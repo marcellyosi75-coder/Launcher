@@ -59,6 +59,7 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
 
     <queries>
         <intent>
@@ -1111,6 +1112,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 
@@ -1128,6 +1130,7 @@ public class RecentService extends AccessibilityService {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private String current;
+    private long oursSince; // kapan layar Recent kita tampil, 0 = tidak
 
     private final Runnable capture = new Runnable() {
         @Override
@@ -1148,10 +1151,26 @@ public class RecentService extends AccessibilityService {
         // layar Recent bawaan, mis. com.android.quickstep.RecentsActivity
         if (name.toString().contains("Recents")) {
             watch(null);
+            // jeda kecil agar kejadian susulan tidak dianggap tekanan kedua
+            boolean again = oursSince > 0 && SystemClock.uptimeMillis() - oursSince > 700;
+            if (again) {
+                oursSince = 0;
+            }
             startActivity(new Intent(this, RecentActivity.class)
+                    .putExtra("back", again)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        } else if (pkg.equals("com.android.systemui") || pkg.equals(getPackageName())) {
+        } else if (name.toString().equals(RecentActivity.class.getName())) {
             watch(null);
+            if (oursSince == 0) {
+                oursSince = SystemClock.uptimeMillis();
+            }
+        } else if (pkg.equals("com.android.systemui")) {
+            watch(null);
+        } else if (pkg.equals(getPackageName())) {
+            if (name.toString().startsWith("id.launcher.")) {
+                oursSince = 0;
+                watch(null);
+            }
         } else {
             try {
                 // keyboard dan dialog bukan activity, jadi diabaikan
@@ -1159,6 +1178,7 @@ public class RecentService extends AccessibilityService {
             } catch (PackageManager.NameNotFoundException e) {
                 return;
             }
+            oursSince = 0;
             watch(getPackageManager().getLaunchIntentForPackage(pkg) == null ? null : pkg);
         }
     }
@@ -1212,18 +1232,28 @@ public class RecentService extends AccessibilityService {
 
 FILES["app/src/main/java/id/launcher/RecentActivity.java"] = r'''package id.launcher;
 
+import android.animation.ArgbEvaluator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.ActivityOptions;
 import android.app.usage.UsageStats;
 import android.app.usage.UsageStatsManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -1236,26 +1266,106 @@ import java.util.List;
 public class RecentActivity extends Activity {
     private static final int MATCH = -1;
     private static final int WRAP = -2;
+
     private LinearLayout list;
+    private TextView closeAll;
+    private GradientDrawable closeShape;
+    private SharedPreferences closed; // paket -> waktu ditutup
     private boolean night;
+    private boolean goBack;
+    private boolean busy;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         night = Cfg.night(this);
+        closed = getSharedPreferences("closed", MODE_PRIVATE);
+        goBack = getIntent().getBooleanExtra("back", false);
+
         list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.HORIZONTAL);
         list.setGravity(Gravity.CENTER_VERTICAL);
-        list.setPadding(dp(24), dp(16), dp(24), dp(16));
+        list.setPadding(dp(24), dp(16), dp(24), dp(72));
+        list.setClipChildren(false);
+        list.setClipToPadding(false);
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setFillViewport(true);
         scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setBackgroundColor(Cfg.scrim(night, 0.8f));
+        scroll.setClipChildren(false);
         scroll.addView(list);
-        setContentView(scroll);
+
+        closeShape = new GradientDrawable();
+        closeShape.setCornerRadius(dp(24));
+        closeAll = new TextView(this);
+        closeAll.setGravity(Gravity.CENTER);
+        closeAll.setBackground(closeShape);
+        closeAll.setOnClickListener(v -> closeEverything());
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Cfg.scrim(night, 0.8f));
+        root.addView(scroll, new FrameLayout.LayoutParams(MATCH, MATCH));
+        FrameLayout.LayoutParams button = new FrameLayout.LayoutParams(
+                dp(160), dp(48), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        button.bottomMargin = dp(20);
+        root.addView(closeAll, button);
+        setContentView(root);
     }
 
-    /** Latar memudar masuk, kartu naik bergantian. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        goBack = intent.getBooleanExtra("back", false);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        busy = false;
+        fill();
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+        if (goBack) {
+            goBack = false;
+            list.post(this::returnToLast);
+        } else {
+            enter();
+        }
+    }
+
+    /** Kembali: ke layar utama. */
+    @Override
+    public void onBackPressed() {
+        home();
+    }
+
+    private void home() {
+        startActivity(new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+        finish();
+    }
+
+    /** Tombol Recent ditekan lagi: kartu terdepan membesar lalu aplikasinya dibuka. */
+    private void returnToLast() {
+        if (list.getChildCount() == 0 || !(list.getChildAt(0).getTag() instanceof String)) {
+            home();
+            return;
+        }
+        View card = list.getChildAt(0);
+        card.animate().scaleX(1.5f).scaleY(1.5f).setDuration(180)
+                .withEndAction(() -> open(card, (String) card.getTag())).start();
+    }
+
+    private void open(View card, String pkg) {
+        Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (intent == null) {
+            return;
+        }
+        ActivityOptions zoom = ActivityOptions.makeScaleUpAnimation(
+                card, 0, 0, card.getWidth(), card.getHeight());
+        startActivity(intent, zoom.toBundle());
+        finish();
+    }
+
     private void enter() {
         for (int i = 0; i < list.getChildCount(); i++) {
             View card = list.getChildAt(i);
@@ -1269,35 +1379,30 @@ public class RecentActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onResume() {
-        super.onResume();
-        fill();
-        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
-        enter();
-    }
-
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     private void fill() {
         list.removeAllViews();
+        resetButton();
         PackageManager pm = getPackageManager();
         UsageStatsManager usage = (UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
         long now = System.currentTimeMillis();
         List<UsageStats> stats = new ArrayList<>(
                 usage.queryAndAggregateUsageStats(now - 24L * 3600 * 1000, now).values());
+        boolean permitted = !stats.isEmpty();
         Collections.sort(stats, (a, b) -> Long.compare(b.getLastTimeUsed(), a.getLastTimeUsed()));
         int count = 0;
         for (UsageStats item : stats) {
             String pkg = item.getPackageName();
-            Intent open = pm.getLaunchIntentForPackage(pkg);
-            if (open == null || pkg.equals(getPackageName()) || item.getTotalTimeInForeground() == 0) {
+            if (pm.getLaunchIntentForPackage(pkg) == null || pkg.equals(getPackageName())
+                    || item.getTotalTimeInForeground() == 0
+                    || item.getLastTimeUsed() <= closed.getLong(pkg, 0)) {
                 continue;
             }
             try {
-                add(pm, pkg, open);
+                add(pm, pkg);
             } catch (PackageManager.NameNotFoundException ignored) {
                 continue;
             }
@@ -1306,22 +1411,28 @@ public class RecentActivity extends Activity {
             }
         }
         if (count == 0) {
+            closeAll.setVisibility(View.GONE);
             TextView hint = new TextView(this);
-            hint.setText("Belum ada data. Ketuk untuk memberi Akses penggunaan.");
+            hint.setText(permitted ? "Tidak ada aplikasi terbaru"
+                    : "Belum ada data. Ketuk untuk memberi Akses penggunaan.");
             hint.setTextColor(Cfg.fg(night));
             hint.setTextSize(16);
-            hint.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
-            list.addView(hint);
+            hint.setGravity(Gravity.CENTER);
+            if (!permitted) {
+                hint.setOnClickListener(v ->
+                        startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+            }
+            list.addView(hint, new LinearLayout.LayoutParams(MATCH, WRAP, 1f));
         }
     }
 
-    private void add(PackageManager pm, String pkg, Intent open)
-            throws PackageManager.NameNotFoundException {
+    private void add(PackageManager pm, String pkg) throws PackageManager.NameNotFoundException {
         float density = getResources().getDisplayMetrics().density;
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(dp(10), dp(10), dp(10), dp(10));
-        row.setBackground(Cfg.glass(night, density, 18));
+        LinearLayout card = new LinearLayout(this);
+        card.setTag(pkg);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(10), dp(10), dp(10), dp(10));
+        card.setBackground(Cfg.glass(night, density, 18));
 
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -1335,7 +1446,7 @@ public class RecentActivity extends Activity {
         name.setTextColor(Cfg.fg(night));
         name.setPadding(dp(8), 0, 0, 0);
         head.addView(name);
-        row.addView(head);
+        card.addView(head);
 
         ImageView preview = new ImageView(this);
         Bitmap shot = RecentService.SHOTS.get(pkg);
@@ -1343,26 +1454,152 @@ public class RecentActivity extends Activity {
             preview.setImageBitmap(shot);
             preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
         } else {
-            // belum ada pratinjau: tampilkan ikon besar
             preview.setImageDrawable(pm.getApplicationIcon(pkg));
             preview.setScaleType(ImageView.ScaleType.CENTER);
         }
         LinearLayout.LayoutParams shotParams = new LinearLayout.LayoutParams(MATCH, dp(360));
         shotParams.topMargin = dp(8);
-        row.addView(preview, shotParams);
-        row.setOnClickListener(v -> {
-            startActivity(open);
-            finish();
-        });
-        // tahan lama: App info (untuk Paksa berhenti)
-        row.setOnLongClickListener(v -> {
+        card.addView(preview, shotParams);
+
+        card.setOnClickListener(v -> open(card, pkg));
+        card.setOnLongClickListener(v -> {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.fromParts("package", pkg, null)));
             return true;
         });
+        swipeUp(card, pkg);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(200), WRAP);
         params.rightMargin = dp(12);
-        list.addView(row, params);
+        list.addView(card, params);
+    }
+
+    private void swipeUp(final View card, final String pkg) {
+        final int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+        final float[] down = new float[2];
+        final boolean[] drag = {false};
+        card.setOnTouchListener((v, event) -> {
+            float dx = event.getRawX() - down[0];
+            float dy = event.getRawY() - down[1];
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    down[0] = event.getRawX();
+                    down[1] = event.getRawY();
+                    drag[0] = false;
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    if (!drag[0] && -dy > slop && -dy > Math.abs(dx)) {
+                        drag[0] = true;
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                        v.cancelLongPress();
+                        v.setPressed(false);
+                    }
+                    if (drag[0]) {
+                        v.setTranslationY(Math.min(0f, dy));
+                        v.setAlpha(Math.max(0.3f, 1f + dy / dp(500)));
+                    }
+                    return drag[0];
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (!drag[0]) {
+                        return false;
+                    }
+                    if (event.getActionMasked() == MotionEvent.ACTION_UP && -dy > dp(110)) {
+                        fly(v, 0, () -> remove(v, pkg));
+                    } else {
+                        v.animate().translationY(0f).alpha(1f).setStartDelay(0).setDuration(200)
+                                .withEndAction(null).start();
+                    }
+                    return true;
+                default:
+                    return drag[0];
+            }
+        });
+    }
+
+    private void fly(View card, long delay, Runnable after) {
+        card.animate().translationY(-card.getRootView().getHeight()).alpha(0f)
+                .setStartDelay(delay).setDuration(240)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(after).start();
+    }
+
+    /** Hapus dari daftar dan hentikan proses latar belakangnya. */
+    private void close(String pkg) {
+        closed.edit().putLong(pkg, System.currentTimeMillis()).apply();
+        RecentService.SHOTS.remove(pkg);
+        ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).killBackgroundProcesses(pkg);
+    }
+
+    private void remove(View card, String pkg) {
+        close(pkg);
+        int index = list.indexOfChild(card);
+        int gap = card.getWidth() + dp(12);
+        list.removeView(card);
+        // kartu di kanan bergeser halus mengisi celah
+        for (int i = index; i >= 0 && i < list.getChildCount(); i++) {
+            View next = list.getChildAt(i);
+            next.setTranslationX(gap);
+            next.animate().translationX(0f).setStartDelay(0).setDuration(220)
+                    .withEndAction(null).start();
+        }
+        if (list.getChildCount() == 0) {
+            done();
+        }
+    }
+
+    private void closeEverything() {
+        if (busy) {
+            return;
+        }
+        busy = true;
+        int count = list.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View card = list.getChildAt(i);
+            close((String) card.getTag());
+            fly(card, 60L * i, null);
+        }
+        list.postDelayed(this::done, 60L * count + 200);
+    }
+
+    private void resetButton() {
+        closeAll.setVisibility(View.VISIBLE);
+        closeAll.setText("Tutup semua");
+        closeAll.setTextSize(15);
+        closeAll.setTextColor(0xFF1A1C21);
+        closeAll.setScaleX(1f);
+        closeAll.setScaleY(1f);
+        closeShape.setColor(0xFFE0A458);
+        closeAll.getLayoutParams().width = dp(160);
+        closeAll.requestLayout();
+    }
+
+    /** Tombol menyusut jadi lingkaran hijau bercentang, lalu ke layar utama. */
+    private void done() {
+        busy = true;
+        closeAll.setText("");
+        ValueAnimator morph = ValueAnimator.ofFloat(0f, 1f);
+        morph.setDuration(320);
+        morph.setInterpolator(new DecelerateInterpolator());
+        ArgbEvaluator colors = new ArgbEvaluator();
+        int from = dp(160);
+        int to = dp(48);
+        morph.addUpdateListener(a -> {
+            float f = (Float) a.getAnimatedValue();
+            closeShape.setColor((Integer) colors.evaluate(f, 0xFFE0A458, 0xFF2EB872));
+            closeAll.getLayoutParams().width = Math.round(from + (to - from) * f);
+            closeAll.requestLayout();
+        });
+        morph.start();
+        closeAll.postDelayed(() -> {
+            closeAll.setText("\u2713");
+            closeAll.setTextSize(24);
+            closeAll.setTextColor(0xFFFFFFFF);
+            closeAll.setScaleX(0.6f);
+            closeAll.setScaleY(0.6f);
+            closeAll.animate().scaleX(1f).scaleY(1f).setDuration(300)
+                    .setInterpolator(new OvershootInterpolator(2.5f)).start();
+        }, 300);
+        closeAll.postDelayed(this::home, 1100);
     }
 }
 '''
