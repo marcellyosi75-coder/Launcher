@@ -57,6 +57,7 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
@@ -70,6 +71,7 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
 
     <application
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:icon="@drawable/ic"
         android:label="Launcher"
         android:theme="@style/T">
@@ -95,6 +97,17 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
             android:taskAffinity=""
+            android:theme="@style/T" />
+        <activity
+            android:name=".BrowserActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/T" />
+        <activity
+            android:name=".IptvActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/T" />
         <service
             android:name=".RecentService"
@@ -149,6 +162,12 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -176,7 +195,11 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
 public class MainActivity extends Activity {
     static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
@@ -189,11 +212,71 @@ public class MainActivity extends Activity {
         Drawable icon;
         boolean user;
         int count;
+        boolean folder;
+        Class<?> target;
+    }
+
+    /** Ikon bulat-persegi sederhana: huruf, atau empat kotak untuk folder. */
+    static class Badge extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int color;
+        private final int ink;
+        private final String text;
+
+        Badge(int color, int ink, String text) {
+            this.color = color;
+            this.ink = ink;
+            this.text = text;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float w = b.width();
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(color);
+            canvas.drawRoundRect(new RectF(b), w * 0.22f, w * 0.22f, paint);
+            paint.setColor(ink);
+            if (text != null) {
+                paint.setTextAlign(Paint.Align.CENTER);
+                paint.setFakeBoldText(true);
+                paint.setTextSize(w * 0.42f);
+                canvas.drawText(text, b.centerX(), b.centerY() - (paint.ascent() + paint.descent()) / 2, paint);
+            } else {
+                float side = w * 0.2f;
+                float gap = w * 0.08f;
+                float left = b.left + (w - 2 * side - gap) / 2;
+                float top = b.top + (b.height() - 2 * side - gap) / 2;
+                for (int i = 0; i < 4; i++) {
+                    float x = left + (i % 2) * (side + gap);
+                    float y = top + (i / 2) * (side + gap);
+                    canvas.drawRoundRect(new RectF(x, y, x + side, y + side), side * 0.25f, side * 0.25f, paint);
+                }
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter filter) {
+            paint.setColorFilter(filter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
     }
 
     private final List<App> all = new ArrayList<>();
     private final List<App> shown = new ArrayList<>();
     private SharedPreferences prefs;
+    private SharedPreferences org;
+    private final Set<String> hidden = new HashSet<>();
+    private final Map<String, Set<String>> folders = new TreeMap<>();
     private LinearLayout root;
     private EditText search;
     private GridView grid;
@@ -221,6 +304,8 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("usage", MODE_PRIVATE);
+        org = getSharedPreferences("organize", MODE_PRIVATE);
+        loadOrganize();
         density = getResources().getDisplayMetrics().density;
         night = Cfg.night(this);
         fg = Cfg.fg(night);
@@ -249,6 +334,8 @@ public class MainActivity extends Activity {
             recreate();
             return;
         }
+        loadOrganize();
+        filter();
         boolean oldList = listMode;
         int oldColumns = columns;
         loadSettings();
@@ -507,7 +594,7 @@ public class MainActivity extends Activity {
         cardRow.removeAllViews();
         List<App> top = new ArrayList<>();
         for (App app : all) {
-            if (app.count > 0) {
+            if (app.count > 0 && !hidden.contains(app.pkg)) {
                 top.add(app);
             }
         }
@@ -550,28 +637,109 @@ public class MainActivity extends Activity {
             app.count = prefs.getInt(pkg, 0);
             all.add(app);
         }
+        all.add(internal("Browser", "internal:browser", BrowserActivity.class, 0xFF3B82F6, "B"));
+        all.add(internal("IPTV", "internal:iptv", IptvActivity.class, 0xFF8B5CF6, "TV"));
         Collections.sort(all, (x, y) -> x.label.compareToIgnoreCase(y.label));
         filter();
+    }
+
+    private App internal(String label, String key, Class<?> target, int color, String letter) {
+        App app = new App();
+        app.label = label;
+        app.pkg = key;
+        app.target = target;
+        app.icon = new Badge(color, 0xFFFFFFFF, letter);
+        app.count = prefs.getInt(key, 0);
+        return app;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void loadOrganize() {
+        hidden.clear();
+        hidden.addAll(org.getStringSet("hidden", new HashSet<String>()));
+        folders.clear();
+        for (Map.Entry<String, ?> e : org.getAll().entrySet()) {
+            if (e.getKey().startsWith("f:") && e.getValue() instanceof Set) {
+                folders.put(e.getKey().substring(2), new HashSet<>((Set<String>) e.getValue()));
+            }
+        }
+    }
+
+    private App folderApp(String name) {
+        App app = new App();
+        app.label = name;
+        app.pkg = "folder:" + name;
+        app.folder = true;
+        app.icon = new Badge(0xFFE0A458, 0xFF1A1C21, null);
+        return app;
+    }
+
+    private boolean hasInstalled(String name, Set<String> installed) {
+        for (String pkg : folders.get(name)) {
+            if (installed.contains(pkg)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void filter() {
         String needle = search.getText().toString().trim().toLowerCase(Locale.getDefault());
         shown.clear();
+        Set<String> inFolder = new HashSet<>();
+        for (Set<String> members : folders.values()) {
+            inFolder.addAll(members);
+        }
+        Set<String> installed = new HashSet<>();
         for (App app : all) {
-            if (needle.isEmpty()
-                    || app.label.toLowerCase(Locale.getDefault()).contains(needle)) {
-                shown.add(app);
+            installed.add(app.pkg);
+        }
+        if (needle.isEmpty()) {
+            for (App app : all) {
+                if (!hidden.contains(app.pkg) && !inFolder.contains(app.pkg)) {
+                    shown.add(app);
+                }
+            }
+            for (String name : folders.keySet()) {
+                if (hasInstalled(name, installed)) {
+                    shown.add(folderApp(name));
+                }
+            }
+            Collections.sort(shown, (x, y) -> x.label.compareToIgnoreCase(y.label));
+        } else {
+            // saat mencari, aplikasi tersembunyi dan isi folder tetap ditemukan
+            for (App app : all) {
+                if (app.label.toLowerCase(Locale.getDefault()).contains(needle)) {
+                    shown.add(app);
+                }
+            }
+            for (String name : folders.keySet()) {
+                if (name.toLowerCase(Locale.getDefault()).contains(needle)
+                        && hasInstalled(name, installed)) {
+                    shown.add(folderApp(name));
+                }
             }
         }
         adapter.notifyDataSetChanged();
         refreshCard();
     }
 
+    private int dialogStyle() {
+        return night ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+    }
+
     private void launch(App app) {
-        Intent intent = new Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LAUNCHER)
-                .setComponent(app.component)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        if (app.folder) {
+            openFolder(app.label);
+            return;
+        }
+        Intent intent = app.target != null
+                ? new Intent(this, app.target)
+                : new Intent(Intent.ACTION_MAIN)
+                        .addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setComponent(app.component)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         try {
             startActivity(intent);
         } catch (Exception e) {
@@ -585,27 +753,156 @@ public class MainActivity extends Activity {
         refreshCard();
     }
 
-    private void menu(final App app) {
-        final List<String> items = new ArrayList<>();
-        items.add("App info");
-        if (app.user) {
-            items.add("Uninstall");
+    private void openIntent(Intent intent) {
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "Tidak bisa dibuka", Toast.LENGTH_SHORT).show();
         }
-        int style = night ? android.R.style.Theme_DeviceDefault_Dialog_Alert
-                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
-        new AlertDialog.Builder(this, style)
-                .setTitle(app.label)
+    }
+
+    private String folderOf(String pkg) {
+        for (Map.Entry<String, Set<String>> e : folders.entrySet()) {
+            if (e.getValue().contains(pkg)) {
+                return e.getKey();
+            }
+        }
+        return null;
+    }
+
+    private void saveFolder(String name) {
+        Set<String> members = folders.get(name);
+        if (members == null || members.isEmpty()) {
+            folders.remove(name);
+            org.edit().remove("f:" + name).apply();
+        } else {
+            org.edit().putStringSet("f:" + name, new HashSet<>(members)).apply();
+        }
+    }
+
+    private void toggleHidden(App app) {
+        if (!hidden.remove(app.pkg)) {
+            hidden.add(app.pkg);
+        }
+        org.edit().putStringSet("hidden", new HashSet<>(hidden)).apply();
+        filter();
+    }
+
+    private void putInFolder(String name, String pkg) {
+        String old = folderOf(pkg);
+        if (old != null) {
+            folders.get(old).remove(pkg);
+            saveFolder(old);
+        }
+        Set<String> members = folders.get(name);
+        if (members == null) {
+            members = new HashSet<>();
+            folders.put(name, members);
+        }
+        members.add(pkg);
+        saveFolder(name);
+        filter();
+    }
+
+    private void leaveFolder(String pkg) {
+        String old = folderOf(pkg);
+        if (old != null) {
+            folders.get(old).remove(pkg);
+            saveFolder(old);
+            filter();
+        }
+    }
+
+    private void chooseFolder(final App app) {
+        final List<String> names = new ArrayList<>(folders.keySet());
+        List<String> items = new ArrayList<>(names);
+        items.add("Folder baru...");
+        new AlertDialog.Builder(this, dialogStyle())
+                .setTitle("Masukkan ke folder")
                 .setItems(items.toArray(new String[0]), (dialog, which) -> {
-                    Uri uri = Uri.fromParts("package", app.pkg, null);
-                    Intent intent = which == 0
-                            ? new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri)
-                            : new Intent(Intent.ACTION_DELETE, uri);
-                    try {
-                        startActivity(intent);
-                    } catch (Exception e) {
-                        Toast.makeText(this, "Tidak bisa dibuka", Toast.LENGTH_SHORT).show();
+                    if (which < names.size()) {
+                        putInFolder(names.get(which), app.pkg);
+                    } else {
+                        newFolder(app);
                     }
                 })
+                .setNegativeButton("Batal", null)
+                .show();
+    }
+
+    private void newFolder(final App app) {
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Nama folder");
+        input.setTextColor(fg);
+        input.setHintTextColor(dim);
+        new AlertDialog.Builder(this, dialogStyle())
+                .setTitle("Folder baru")
+                .setView(input)
+                .setPositiveButton("Buat", (dialog, which) -> {
+                    String name = input.getText().toString().trim();
+                    if (!name.isEmpty()) {
+                        putInFolder(name, app.pkg);
+                    }
+                })
+                .setNegativeButton("Batal", null)
+                .show();
+    }
+
+    private void openFolder(final String name) {
+        final List<App> members = new ArrayList<>();
+        Set<String> inside = folders.get(name);
+        for (App app : all) {
+            if (inside != null && inside.contains(app.pkg)) {
+                members.add(app);
+            }
+        }
+        String[] labels = new String[members.size()];
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = members.get(i).label;
+        }
+        new AlertDialog.Builder(this, dialogStyle())
+                .setTitle(name)
+                .setItems(labels, (dialog, which) -> launch(members.get(which)))
+                .setNegativeButton("Tutup", null)
+                .show();
+    }
+
+    private void menu(final App app) {
+        final List<String> items = new ArrayList<>();
+        final List<Runnable> actions = new ArrayList<>();
+        if (app.folder) {
+            items.add("Buka");
+            actions.add(() -> openFolder(app.label));
+            items.add("Bubarkan folder");
+            actions.add(() -> {
+                folders.remove(app.label);
+                org.edit().remove("f:" + app.label).apply();
+                filter();
+            });
+        } else {
+            if (app.target == null) {
+                final Uri uri = Uri.fromParts("package", app.pkg, null);
+                items.add("App info");
+                actions.add(() -> openIntent(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri)));
+                if (app.user) {
+                    items.add("Uninstall");
+                    actions.add(() -> openIntent(new Intent(Intent.ACTION_DELETE, uri)));
+                }
+            }
+            items.add(hidden.contains(app.pkg) ? "Tampilkan" : "Sembunyikan");
+            actions.add(() -> toggleHidden(app));
+            if (folderOf(app.pkg) != null) {
+                items.add("Keluarkan dari folder");
+                actions.add(() -> leaveFolder(app.pkg));
+            } else {
+                items.add("Masukkan ke folder");
+                actions.add(() -> chooseFolder(app));
+            }
+        }
+        new AlertDialog.Builder(this, dialogStyle())
+                .setTitle(app.label)
+                .setItems(items.toArray(new String[0]), (dialog, which) -> actions.get(which).run())
                 .setNegativeButton("Batal", null)
                 .show();
     }
@@ -951,6 +1248,21 @@ public class SettingsActivity extends Activity {
         });
         home.addView(row("Riwayat Sering dibuka", "Hitung ulang dari nol", clear));
 
+        section("ORGANISASI");
+        LinearLayout organize = card();
+        organize.addView(row("Aplikasi tersembunyi", "Tahan lama pada aplikasi untuk menyembunyikan. Tetap bisa dicari.",
+                action("Tampilkan semua", () -> {
+                    getSharedPreferences("organize", MODE_PRIVATE).edit().remove("hidden").apply();
+                    Toast.makeText(this, "Semua aplikasi ditampilkan", Toast.LENGTH_SHORT).show();
+                })));
+
+        section("ONLINE");
+        LinearLayout online = card();
+        online.addView(row("Browser", "Dengan pemblokir iklan",
+                action("Buka", () -> startActivity(new Intent(this, BrowserActivity.class)))));
+        online.addView(row("IPTV", "Putar playlist M3U milik Anda",
+                action("Buka", () -> startActivity(new Intent(this, IptvActivity.class)))));
+
         section("RECENT APPS");
         LinearLayout recent = card();
         recent.addView(row("1. Akses penggunaan", "Membaca daftar aplikasi terakhir dipakai",
@@ -958,8 +1270,8 @@ public class SettingsActivity extends Activity {
         recent.addView(row("2. Aksesibilitas", "Deteksi tombol Recent dan gambar pratinjau",
                 button("Buka", Settings.ACTION_ACCESSIBILITY_SETTINGS)));
 
-        TextView privacy = text("Privasi: aplikasi ini tidak punya izin internet, jadi tidak bisa "
-                + "mengunggah data atau melacak Anda. Gambar pratinjau hanya ada di memori (RAM), "
+        TextView privacy = text("Privasi: tidak ada kode yang mengirim data atau melacak Anda; internet hanya dipakai "
+                + "Browser dan IPTV saat Anda membukanya. Gambar pratinjau hanya ada di memori (RAM), "
                 + "tidak disimpan ke penyimpanan, dan hilang saat layanan dimatikan atau HP restart. "
                 + "Izin bisa dicabut kapan saja.", 12, dim, false);
         privacy.setPadding(0, dp(8), 0, dp(8));
@@ -967,7 +1279,7 @@ public class SettingsActivity extends Activity {
 
         section("TENTANG");
         LinearLayout about = card();
-        TextView info = text("Launcher ringan. Tanpa iklan, tanpa izin internet, "
+        TextView info = text("Launcher ringan. Tanpa iklan dan pelacak, "
                 + "data hanya tersimpan di HP ini.", 13, dim, false);
         info.setPadding(0, dp(8), 0, dp(8));
         about.addView(info);
@@ -979,6 +1291,15 @@ public class SettingsActivity extends Activity {
         view.setBackground(round(accent, 10));
         pressable(view);
         view.setOnClickListener(v -> startActivity(new Intent(action)));
+        return view;
+    }
+
+    private TextView action(String label, final Runnable run) {
+        TextView view = text(label, 13, onAccent, true);
+        view.setPadding(dp(16), dp(8), dp(16), dp(8));
+        view.setBackground(round(accent, 10));
+        pressable(view);
+        view.setOnClickListener(v -> run.run());
         return view;
     }
 
@@ -1600,6 +1921,623 @@ public class RecentActivity extends Activity {
                     .setInterpolator(new OvershootInterpolator(2.5f)).start();
         }, 300);
         closeAll.postDelayed(this::home, 1100);
+    }
+}
+'''
+
+FILES["app/src/main/java/id/launcher/BrowserActivity.java"] = r'''package id.launcher;
+
+import android.app.Activity;
+import android.net.Uri;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.text.InputType;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+
+import java.io.ByteArrayInputStream;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+
+/** Browser kecil dengan pemblokir iklan berbasis daftar domain. */
+public class BrowserActivity extends Activity {
+    private static final Set<String> BLOCK = new HashSet<>(Arrays.asList(
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com", "googletagservices.com",
+            "googletagmanager.com", "google-analytics.com", "adservice.google.com", "2mdn.net",
+            "adnxs.com", "adsrvr.org", "taboola.com", "outbrain.com", "criteo.com", "criteo.net",
+            "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com", "amazon-adsystem.com",
+            "moatads.com", "scorecardresearch.com", "quantserve.com", "adcolony.com", "applovin.com",
+            "mopub.com", "smaato.net", "inmobi.com", "popads.net", "popcash.net", "propellerads.com",
+            "exoclick.com", "juicyads.com", "trafficjunky.net", "adsterra.com", "revcontent.com",
+            "mgid.com", "zedo.com", "yieldmo.com", "adform.net", "advertising.com", "serving-sys.com",
+            "bidswitch.net", "contextweb.com", "lijit.com", "sharethrough.com", "teads.tv",
+            "smartadserver.com", "hotjar.com", "adition.com", "media.net", "adroll.com", "undertone.com",
+            "tapad.com", "everesttech.net", "krxd.net", "demdex.net", "3lift.com", "indexww.com",
+            "spotxchange.com", "adskeeper.com", "clickadu.com", "hilltopads.net", "onclickads.net"));
+    private static final String HIDE_JS = "(function(){var s=document.createElement('style');"
+            + "s.textContent=\"ins.adsbygoogle,.adsbygoogle,[id^=google_ads],[id^=div-gpt-ad],"
+            + "iframe[src*=doubleclick],iframe[src*=googlesyndication]{display:none!important}\";"
+            + "document.head.appendChild(s);})();";
+
+    private WebView web;
+    private EditText address;
+    private ProgressBar bar;
+    private TextView shield;
+    private boolean adblock;
+    private volatile int blocked;
+    private float density;
+
+    private int dp(int value) {
+        return Math.round(value * density);
+    }
+
+    private static boolean isAd(Uri uri) {
+        String host = uri.getHost();
+        while (host != null && host.indexOf('.') > 0) {
+            if (BLOCK.contains(host)) {
+                return true;
+            }
+            host = host.substring(host.indexOf('.') + 1);
+        }
+        return false;
+    }
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        boolean night = Cfg.night(this);
+        density = getResources().getDisplayMetrics().density;
+        adblock = Cfg.s(this).getBoolean("adblock", true);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(night ? 0xFF111216 : 0xFFF4F4F6);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(dp(8), dp(8), dp(8), dp(8));
+        address = new EditText(this);
+        address.setSingleLine(true);
+        address.setHint("Cari atau ketik alamat");
+        address.setHintTextColor(Cfg.dim(night));
+        address.setTextColor(Cfg.fg(night));
+        address.setTextSize(15);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setImeOptions(EditorInfo.IME_ACTION_GO);
+        address.setPadding(dp(14), dp(8), dp(14), dp(8));
+        address.setBackground(Cfg.glass(night, density, 14));
+        address.setOnEditorActionListener((v, actionId, event) -> {
+            go(address.getText().toString());
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            imm.hideSoftInputFromWindow(address.getWindowToken(), 0);
+            web.requestFocus();
+            return true;
+        });
+        top.addView(address, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        shield = new TextView(this);
+        shield.setTextSize(13);
+        shield.setTextColor(Cfg.fg(night));
+        shield.setGravity(Gravity.CENTER);
+        shield.setPadding(dp(12), dp(10), dp(12), dp(10));
+        shield.setBackground(Cfg.glass(night, density, 14));
+        shield.setOnClickListener(v -> {
+            adblock = !adblock;
+            Cfg.s(this).edit().putBoolean("adblock", adblock).apply();
+            updateShield();
+            web.reload();
+        });
+        LinearLayout.LayoutParams shieldParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shieldParams.leftMargin = dp(8);
+        top.addView(shield, shieldParams);
+        root.addView(top);
+
+        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
+
+        web = new WebView(this);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setSupportMultipleWindows(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int progress) {
+                bar.setProgress(progress);
+                bar.setVisibility(progress >= 100 ? android.view.View.INVISIBLE : android.view.View.VISIBLE);
+            }
+        });
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (adblock && isAd(request.getUrl())) {
+                    blocked++;
+                    shield.post(BrowserActivity.this::updateShield);
+                    return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
+                }
+                return null;
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String scheme = request.getUrl().getScheme();
+                return !("http".equals(scheme) || "https".equals(scheme));
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                blocked = 0;
+                updateShield();
+                if (!address.hasFocus()) {
+                    address.setText(url);
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (adblock) {
+                    view.evaluateJavascript(HIDE_JS, null);
+                }
+            }
+        });
+        root.addView(web, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+        updateShield();
+        web.loadUrl("https://duckduckgo.com");
+    }
+
+    private void updateShield() {
+        shield.setText(adblock ? "Iklan diblokir: " + blocked : "Pemblokir mati");
+    }
+
+    private void go(String input) {
+        String text = input.trim();
+        if (text.isEmpty()) {
+            return;
+        }
+        String url;
+        if (text.startsWith("http://") || text.startsWith("https://")) {
+            url = text;
+        } else if (!text.contains(" ") && text.contains(".")) {
+            url = "https://" + text;
+        } else {
+            url = "https://duckduckgo.com/?q=" + Uri.encode(text);
+        }
+        web.loadUrl(url);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (web.canGoBack()) {
+            web.goBack();
+        } else {
+            finish();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        web.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
+    }
+
+    @Override
+    protected void onDestroy() {
+        ((ViewGroup) web.getParent()).removeView(web);
+        web.destroy();
+        super.onDestroy();
+    }
+}
+'''
+
+FILES["app/src/main/java/id/launcher/IptvActivity.java"] = r'''package id.launcher;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Spannable;
+import android.text.SpannableStringBuilder;
+import android.text.TextWatcher;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.VideoView;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Pemutar IPTV sederhana: muat playlist M3U, cari, putar. */
+public class IptvActivity extends Activity {
+    static class Channel {
+        String name;
+        String group;
+        String url;
+    }
+
+    private static final Pattern GROUP = Pattern.compile("group-title=\"([^\"]*)\"");
+
+    private final List<Channel> all = new ArrayList<>();
+    private final List<Channel> shown = new ArrayList<>();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private BaseAdapter adapter;
+    private EditText urlBox;
+    private EditText search;
+    private TextView status;
+    private FrameLayout player;
+    private VideoView video;
+    private TextView title;
+    private ProgressBar spinner;
+    private boolean night;
+    private float density;
+    private File cache;
+
+    private int dp(int value) {
+        return Math.round(value * density);
+    }
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        night = Cfg.night(this);
+        density = getResources().getDisplayMetrics().density;
+        cache = new File(getCacheDir(), "iptv.m3u");
+        final int fg = Cfg.fg(night);
+        final int dim = Cfg.dim(night);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(night ? 0xFF111216 : 0xFFF4F4F6);
+
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(12), dp(12), dp(12), 0);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        urlBox = new EditText(this);
+        urlBox.setSingleLine(true);
+        urlBox.setHint("URL playlist M3U (http/https)");
+        urlBox.setHintTextColor(dim);
+        urlBox.setTextColor(fg);
+        urlBox.setTextSize(14);
+        urlBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlBox.setPadding(dp(14), dp(8), dp(14), dp(8));
+        urlBox.setBackground(Cfg.glass(night, density, 14));
+        urlBox.setText(Cfg.s(this).getString("iptv_url", ""));
+        row.addView(urlBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView load = new TextView(this);
+        load.setText("Muat");
+        load.setTextSize(14);
+        load.setTypeface(null, android.graphics.Typeface.BOLD);
+        load.setTextColor(0xFF1A1C21);
+        load.setPadding(dp(16), dp(10), dp(16), dp(10));
+        android.graphics.drawable.GradientDrawable accent = new android.graphics.drawable.GradientDrawable();
+        accent.setColor(0xFFE0A458);
+        accent.setCornerRadius(dp(12));
+        load.setBackground(accent);
+        load.setOnClickListener(v -> download(urlBox.getText().toString().trim()));
+        LinearLayout.LayoutParams loadParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        loadParams.leftMargin = dp(8);
+        row.addView(load, loadParams);
+        page.addView(row);
+
+        status = new TextView(this);
+        status.setTextColor(dim);
+        status.setTextSize(12);
+        status.setPadding(dp(4), dp(8), 0, dp(8));
+        page.addView(status);
+
+        search = new EditText(this);
+        search.setSingleLine(true);
+        search.setHint("Cari saluran atau grup");
+        search.setHintTextColor(dim);
+        search.setTextColor(fg);
+        search.setTextSize(14);
+        search.setPadding(dp(14), dp(8), dp(14), dp(8));
+        search.setBackground(Cfg.glass(night, density, 14));
+        search.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                filter();
+            }
+        });
+        page.addView(search);
+
+        adapter = new BaseAdapter() {
+            @Override
+            public int getCount() {
+                return shown.size();
+            }
+
+            @Override
+            public Object getItem(int position) {
+                return shown.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View convert, ViewGroup parent) {
+                TextView view = (TextView) convert;
+                if (view == null) {
+                    view = new TextView(IptvActivity.this);
+                    view.setTextColor(fg);
+                    view.setTextSize(16);
+                    view.setPadding(dp(8), dp(12), dp(8), dp(12));
+                }
+                Channel channel = shown.get(position);
+                SpannableStringBuilder text = new SpannableStringBuilder(channel.name);
+                if (!channel.group.isEmpty()) {
+                    int start = text.length();
+                    text.append("\n").append(channel.group);
+                    text.setSpan(new RelativeSizeSpan(0.75f), start, text.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    text.setSpan(new ForegroundColorSpan(dim), start, text.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                view.setText(text);
+                return view;
+            }
+        };
+        ListView list = new ListView(this);
+        list.setDivider(null);
+        list.setAdapter(adapter);
+        list.setOnItemClickListener((parent, view, position, id) -> play(shown.get(position)));
+        LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        listParams.topMargin = dp(8);
+        page.addView(list, listParams);
+        root.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        player = new FrameLayout(this);
+        player.setBackgroundColor(Color.BLACK);
+        player.setVisibility(View.GONE);
+        video = new VideoView(this);
+        player.addView(video, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+        spinner = new ProgressBar(this);
+        player.addView(spinner, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER));
+        title = new TextView(this);
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(15);
+        title.setBackgroundColor(0x99000000);
+        title.setPadding(dp(16), dp(14), dp(16), dp(14));
+        title.setOnClickListener(v -> stop());
+        player.addView(title, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+        player.setOnClickListener(v -> title.setVisibility(
+                title.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        video.setOnPreparedListener(mp -> spinner.setVisibility(View.GONE));
+        video.setOnInfoListener((mp, what, extra) -> {
+            if (what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                spinner.setVisibility(View.VISIBLE);
+            } else if (what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END
+                    || what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                spinner.setVisibility(View.GONE);
+            }
+            return true;
+        });
+        video.setOnErrorListener((mp, what, extra) -> {
+            spinner.setVisibility(View.GONE);
+            title.setVisibility(View.VISIBLE);
+            title.setText("\u2039  Gagal diputar (siaran mati atau format tidak didukung)");
+            return true;
+        });
+        root.addView(player, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+
+        new Thread(() -> {
+            try {
+                if (cache.exists()) {
+                    List<Channel> cached = parse(new String(read(new FileInputStream(cache)), "UTF-8"));
+                    ui.post(() -> show(cached, "Dari simpanan"));
+                    return;
+                }
+            } catch (Exception ignored) {
+                // simpanan rusak: abaikan
+            }
+            ui.post(() -> status.setText("Tempel URL playlist M3U Anda lalu ketuk Muat."));
+        }).start();
+    }
+
+    private static byte[] read(InputStream in) throws IOException {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            long total = 0;
+            int n;
+            while ((n = in.read(buffer)) > 0) {
+                total += n;
+                if (total > 30_000_000L) {
+                    throw new IOException("playlist terlalu besar");
+                }
+                out.write(buffer, 0, n);
+            }
+            return out.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+
+    private static List<Channel> parse(String text) throws IOException {
+        List<Channel> out = new ArrayList<>();
+        String name = null;
+        String group = "";
+        for (String raw : text.split("\\r?\\n")) {
+            String line = raw.trim();
+            if (line.startsWith("#EXTINF")) {
+                int comma = line.lastIndexOf(',');
+                name = comma >= 0 ? line.substring(comma + 1).trim() : "";
+                if (name.isEmpty()) {
+                    name = "Tanpa nama";
+                }
+                Matcher m = GROUP.matcher(line);
+                group = m.find() ? m.group(1) : "";
+            } else if (!line.isEmpty() && !line.startsWith("#") && name != null) {
+                Channel channel = new Channel();
+                channel.name = name;
+                channel.group = group;
+                channel.url = line;
+                out.add(channel);
+                name = null;
+            }
+        }
+        if (out.isEmpty()) {
+            throw new IOException("bukan playlist M3U");
+        }
+        return out;
+    }
+
+    private void download(final String address) {
+        if (!address.startsWith("http://") && !address.startsWith("https://")) {
+            status.setText("Alamat harus diawali http:// atau https://");
+            return;
+        }
+        status.setText("Memuat...");
+        new Thread(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(20000);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0");
+                byte[] data = read(c.getInputStream());
+                List<Channel> found = parse(new String(data, "UTF-8"));
+                try (FileOutputStream file = new FileOutputStream(cache)) {
+                    file.write(data);
+                }
+                Cfg.s(this).edit().putString("iptv_url", address).apply();
+                ui.post(() -> show(found, "Dimuat dari internet"));
+            } catch (Exception e) {
+                ui.post(() -> status.setText("Gagal: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void show(List<Channel> channels, String source) {
+        all.clear();
+        all.addAll(channels);
+        filter();
+        status.setText(source + ": " + all.size() + " saluran");
+    }
+
+    private void filter() {
+        String needle = search.getText().toString().trim().toLowerCase(Locale.getDefault());
+        shown.clear();
+        for (Channel channel : all) {
+            if (needle.isEmpty()
+                    || channel.name.toLowerCase(Locale.getDefault()).contains(needle)
+                    || channel.group.toLowerCase(Locale.getDefault()).contains(needle)) {
+                shown.add(channel);
+            }
+        }
+        adapter.notifyDataSetChanged();
+    }
+
+    private void play(Channel channel) {
+        player.setVisibility(View.VISIBLE);
+        title.setVisibility(View.VISIBLE);
+        title.setText("\u2039  " + channel.name);
+        spinner.setVisibility(View.VISIBLE);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        video.setVideoURI(Uri.parse(channel.url));
+        video.start();
+    }
+
+    private void stop() {
+        video.stopPlayback();
+        player.setVisibility(View.GONE);
+        getWindow().getDecorView().setSystemUiVisibility(0);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (player.getVisibility() == View.VISIBLE) {
+            stop();
+        } else {
+            finish();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (player.getVisibility() == View.VISIBLE) {
+            video.pause();
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (player.getVisibility() == View.VISIBLE) {
+            video.start();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        video.stopPlayback();
+        super.onDestroy();
     }
 }
 '''
