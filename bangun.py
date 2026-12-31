@@ -952,10 +952,17 @@ public class SettingsActivity extends Activity {
 
         section("RECENT APPS");
         LinearLayout recent = card();
-        recent.addView(row("1. Akses penggunaan", "Untuk membaca aplikasi terakhir",
+        recent.addView(row("1. Akses penggunaan", "Membaca daftar aplikasi terakhir dipakai",
                 button("Buka", Settings.ACTION_USAGE_ACCESS_SETTINGS)));
-        recent.addView(row("2. Aksesibilitas", "Aktifkan Recent ringan",
+        recent.addView(row("2. Aksesibilitas", "Deteksi tombol Recent dan gambar pratinjau",
                 button("Buka", Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+
+        TextView privacy = text("Privasi: aplikasi ini tidak punya izin internet, jadi tidak bisa "
+                + "mengunggah data atau melacak Anda. Gambar pratinjau hanya ada di memori (RAM), "
+                + "tidak disimpan ke penyimpanan, dan hilang saat layanan dimatikan atau HP restart. "
+                + "Izin bisa dicabut kapan saja.", 12, dim, false);
+        privacy.setPadding(0, dp(8), 0, dp(8));
+        recent.addView(privacy);
 
         section("TENTANG");
         LinearLayout about = card();
@@ -1078,7 +1085,7 @@ FILES["app/src/main/res/animator/press.xml"] = r'''<?xml version="1.0" encoding=
 
 FILES["app/src/main/res/values/strings.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="recent_desc">Mendeteksi saat tombol Recent ditekan, lalu menampilkan daftar aplikasi ringan. Isi layar tidak dibaca.</string>
+    <string name="recent_desc">Mendeteksi tombol Recent dan memotret layar aplikasi untuk pratinjau. Gambar hanya di memori HP, tidak disimpan dan tidak dikirim.</string>
 </resources>
 '''
 
@@ -1087,6 +1094,7 @@ FILES["app/src/main/res/xml/recent_service.xml"] = r'''<?xml version="1.0" encod
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:canRetrieveWindowContent="false"
+    android:canTakeScreenshot="true"
     android:description="@string/recent_desc"
     android:notificationTimeout="50" />
 '''
@@ -1094,23 +1102,110 @@ FILES["app/src/main/res/xml/recent_service.xml"] = r'''<?xml version="1.0" encod
 FILES["app/src/main/java/id/launcher/RecentService.java"] = r'''package id.launcher;
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.hardware.HardwareBuffer;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 public class RecentService extends AccessibilityService {
+    /** Pratinjau hanya di RAM, paling banyak 8. */
+    static final Map<String, Bitmap> SHOTS = new LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+            return size() > 8;
+        }
+    };
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private String current;
+
+    private final Runnable capture = new Runnable() {
+        @Override
+        public void run() {
+            shoot();
+            handler.postDelayed(this, 8000);
+        }
+    };
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         CharSequence name = event.getClassName();
-        // layar Recent bawaan, mis. com.android.quickstep.RecentsActivity
-        if (name == null || !name.toString().contains("Recents")) {
+        CharSequence from = event.getPackageName();
+        if (name == null || from == null) {
             return;
         }
-        startActivity(new Intent(this, RecentActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+        String pkg = from.toString();
+        // layar Recent bawaan, mis. com.android.quickstep.RecentsActivity
+        if (name.toString().contains("Recents")) {
+            watch(null);
+            startActivity(new Intent(this, RecentActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } else if (pkg.equals("com.android.systemui") || pkg.equals(getPackageName())) {
+            watch(null);
+        } else {
+            try {
+                // keyboard dan dialog bukan activity, jadi diabaikan
+                getPackageManager().getActivityInfo(new ComponentName(pkg, name.toString()), 0);
+            } catch (PackageManager.NameNotFoundException e) {
+                return;
+            }
+            watch(getPackageManager().getLaunchIntentForPackage(pkg) == null ? null : pkg);
+        }
+    }
+
+    private void watch(String pkg) {
+        current = pkg;
+        handler.removeCallbacks(capture);
+        if (pkg != null && Build.VERSION.SDK_INT >= 30) {
+            handler.postDelayed(capture, 1200);
+        }
+    }
+
+    private void shoot() {
+        final String pkg = current;
+        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pkg == null || Build.VERSION.SDK_INT < 30 || !power.isInteractive()) {
+            return;
+        }
+        takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+            @Override
+            public void onSuccess(ScreenshotResult result) {
+                HardwareBuffer buffer = result.getHardwareBuffer();
+                Bitmap full = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
+                if (full != null && pkg.equals(current)) {
+                    Bitmap copy = full.copy(Bitmap.Config.ARGB_8888, false);
+                    int height = copy.getHeight() * 360 / copy.getWidth();
+                    SHOTS.put(pkg, Bitmap.createScaledBitmap(copy, 360, height, true));
+                }
+                buffer.close();
+            }
+
+            @Override
+            public void onFailure(int errorCode) {
+                // layar terlindung atau terlalu sering: pakai gambar sebelumnya
+            }
+        });
     }
 
     @Override
     public void onInterrupt() {
+    }
+
+    @Override
+    public void onDestroy() {
+        watch(null);
+        SHOTS.clear();
+        super.onDestroy();
     }
 }
 '''
@@ -1122,13 +1217,16 @@ import android.app.usage.UsageStats;
 import android.app.usage.UsageStatsManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.View;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
@@ -1136,6 +1234,8 @@ import java.util.Collections;
 import java.util.List;
 
 public class RecentActivity extends Activity {
+    private static final int MATCH = -1;
+    private static final int WRAP = -2;
     private LinearLayout list;
     private boolean night;
 
@@ -1144,20 +1244,37 @@ public class RecentActivity extends Activity {
         super.onCreate(state);
         night = Cfg.night(this);
         list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        list.setGravity(Gravity.BOTTOM);
-        list.setPadding(dp(16), dp(16), dp(16), dp(16));
-        ScrollView scroll = new ScrollView(this);
+        list.setOrientation(LinearLayout.HORIZONTAL);
+        list.setGravity(Gravity.CENTER_VERTICAL);
+        list.setPadding(dp(24), dp(16), dp(24), dp(16));
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setFillViewport(true);
+        scroll.setHorizontalScrollBarEnabled(false);
         scroll.setBackgroundColor(Cfg.scrim(night, 0.8f));
         scroll.addView(list);
         setContentView(scroll);
+    }
+
+    /** Latar memudar masuk, kartu naik bergantian. */
+    private void enter() {
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View card = list.getChildAt(i);
+            card.setAlpha(0f);
+            card.setTranslationY(dp(60));
+            card.setScaleX(0.9f);
+            card.setScaleY(0.9f);
+            card.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                    .setStartDelay(45L * i).setDuration(260)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         fill();
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+        enter();
     }
 
     private int dp(int value) {
@@ -1200,19 +1317,39 @@ public class RecentActivity extends Activity {
 
     private void add(PackageManager pm, String pkg, Intent open)
             throws PackageManager.NameNotFoundException {
+        float density = getResources().getDisplayMetrics().density;
         LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(10), dp(14), dp(10));
-        row.setBackground(Cfg.glass(night, getResources().getDisplayMetrics().density, 16));
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(10), dp(10), dp(10), dp(10));
+        row.setBackground(Cfg.glass(night, density, 18));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
         ImageView icon = new ImageView(this);
         icon.setImageDrawable(pm.getApplicationIcon(pkg));
-        row.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        head.addView(icon, new LinearLayout.LayoutParams(dp(28), dp(28)));
         TextView name = new TextView(this);
         name.setText(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
-        name.setTextSize(16);
+        name.setTextSize(14);
+        name.setSingleLine(true);
         name.setTextColor(Cfg.fg(night));
-        name.setPadding(dp(14), 0, 0, 0);
-        row.addView(name);
+        name.setPadding(dp(8), 0, 0, 0);
+        head.addView(name);
+        row.addView(head);
+
+        ImageView preview = new ImageView(this);
+        Bitmap shot = RecentService.SHOTS.get(pkg);
+        if (shot != null) {
+            preview.setImageBitmap(shot);
+            preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        } else {
+            // belum ada pratinjau: tampilkan ikon besar
+            preview.setImageDrawable(pm.getApplicationIcon(pkg));
+            preview.setScaleType(ImageView.ScaleType.CENTER);
+        }
+        LinearLayout.LayoutParams shotParams = new LinearLayout.LayoutParams(MATCH, dp(360));
+        shotParams.topMargin = dp(8);
+        row.addView(preview, shotParams);
         row.setOnClickListener(v -> {
             startActivity(open);
             finish();
@@ -1223,8 +1360,8 @@ public class RecentActivity extends Activity {
                     Uri.fromParts("package", pkg, null)));
             return true;
         });
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.topMargin = dp(8);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(200), WRAP);
+        params.rightMargin = dp(12);
         list.addView(row, params);
     }
 }
