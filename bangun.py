@@ -2665,4 +2665,223 @@ public class IptvActivity extends Activity {
         }
     }
 
-    private static String at
+    private static String attr(String attrs, String key) {
+        Matcher m = Pattern.compile("(?:^|,)" + key + "=(\"[^\"]*\"|[^,]*)").matcher(attrs);
+        if (!m.find()) {
+            return "";
+        }
+        String v = m.group(1);
+        return v.startsWith("\"") && v.length() >= 2 ? v.substring(1, v.length() - 1) : v;
+    }
+
+    private static List<Variant> parseVariants(String text, URL base) {
+        List<Variant> out = new ArrayList<>();
+        String[] lines = text.split("\\r?\\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (!line.startsWith("#EXT-X-STREAM-INF:")) {
+                continue;
+            }
+            String attrs = line.substring(18);
+            String uri = null;
+            for (int k = i + 1; k < lines.length; k++) {
+                String next = lines[k].trim();
+                if (!next.isEmpty() && !next.startsWith("#")) {
+                    uri = next;
+                    break;
+                }
+            }
+            if (uri == null) {
+                continue;
+            }
+            try {
+                Variant v = new Variant();
+                v.url = new URL(base, uri).toString();
+                String bw = attr(attrs, "BANDWIDTH");
+                v.bw = bw.isEmpty() ? 0 : Long.parseLong(bw);
+                String res = attr(attrs, "RESOLUTION");
+                int x = res.indexOf('x');
+                String height = x > 0 ? res.substring(x + 1) : "";
+                String label = height.isEmpty() ? "" : height + "p";
+                if (v.bw > 0) {
+                    label += (label.isEmpty() ? "" : " \u00b7 ")
+                            + String.format(Locale.US, "%.1f Mbps", v.bw / 1000000.0);
+                }
+                v.label = label.isEmpty() ? "Kualitas " + (out.size() + 1) : label;
+                out.add(v);
+            } catch (Exception ignored) {
+                // baris rusak: lewati
+            }
+        }
+        Collections.sort(out, (p, q) -> Long.compare(q.bw, p.bw));
+        return out;
+    }
+
+    private void pickQuality() {
+        showHud(false);
+        if (variants.isEmpty()) {
+            Toast.makeText(this, "Siaran ini hanya punya satu kualitas", Toast.LENGTH_SHORT).show();
+            showHud(true);
+            return;
+        }
+        String[] items = new String[variants.size() + 1];
+        items[0] = "Otomatis";
+        for (int i = 0; i < variants.size(); i++) {
+            items[i + 1] = variants.get(i).label;
+        }
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Kualitas gambar")
+                .setSingleChoiceItems(items, quality + 1, (d, which) -> {
+                    d.dismiss();
+                    applyQuality(which - 1);
+                })
+                .setOnDismissListener(d -> showHud(true))
+                .show();
+    }
+
+    private void applyQuality(int index) {
+        quality = index;
+        String url = index < 0 ? masterUrl : variants.get(index).url;
+        mp = null;
+        spinner.setVisibility(View.VISIBLE);
+        video.setVideoURI(Uri.parse(url));
+        video.start();
+    }
+
+    private void pickAudio() {
+        showHud(false);
+        final List<Integer> tracks = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        int selected = -1;
+        try {
+            if (mp != null) {
+                MediaPlayer.TrackInfo[] info = mp.getTrackInfo();
+                int active = mp.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO);
+                for (int i = 0; i < info.length; i++) {
+                    if (info[i].getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
+                        String lang = info[i].getLanguage();
+                        String name = "Audio " + (tracks.size() + 1);
+                        if (lang != null && !lang.isEmpty() && !"und".equals(lang)) {
+                            name += " \u00b7 " + lang;
+                        }
+                        if (i == active) {
+                            selected = tracks.size();
+                        }
+                        tracks.add(i);
+                        names.add(name);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            tracks.clear();
+        }
+        if (tracks.size() < 2) {
+            Toast.makeText(this, mp == null ? "Audio belum siap" : "Hanya satu jalur audio",
+                    Toast.LENGTH_SHORT).show();
+            showHud(true);
+            return;
+        }
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Jalur audio")
+                .setSingleChoiceItems(names.toArray(new String[0]), selected, (d, which) -> {
+                    d.dismiss();
+                    try {
+                        mp.selectTrack(tracks.get(which));
+                    } catch (Exception e) {
+                        Toast.makeText(this, "Gagal ganti audio", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setOnDismissListener(d -> showHud(true))
+                .show();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (player.getVisibility() == View.VISIBLE) {
+            stop();
+        } else {
+            finish();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (player.getVisibility() == View.VISIBLE) {
+            video.pause();
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (player.getVisibility() == View.VISIBLE) {
+            video.start();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacksAndMessages(null);
+        video.stopPlayback();
+        super.onDestroy();
+    }
+}
+'''
+
+for name, content in FILES.items():
+    path = Path("proyek") / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+import base64
+KEYSTORE = """
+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
+"""
+Path("proyek/app/debug.keystore").write_bytes(base64.b64decode(KEYSTORE))
+print(f"{len(FILES)} file dibuat di proyek/")
