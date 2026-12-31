@@ -188,6 +188,7 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -543,7 +544,7 @@ public class MainActivity extends Activity {
                 return cell(shown.get(position), false, listMode, convertView);
             }
         };
-        grid = new GridView(this);
+        grid = new HomeGrid(this);
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         grid.setSelector(new ColorDrawable(0x00000000));
         grid.setVerticalScrollBarEnabled(false);
@@ -1061,6 +1062,67 @@ public class MainActivity extends Activity {
             manager.hideSoftInputFromWindow(search.getWindowToken(), 0);
         }
         root.requestFocus();
+    }
+
+    /** GridView yang bisa ditarik ke bawah untuk kembali ke layar utama, hanya saat sudah di posisi paling atas. */
+    private class HomeGrid extends GridView {
+        private final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+        private float downY;
+        private boolean dragging;
+
+        HomeGrid(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (!homeEnabled) {
+                return super.onInterceptTouchEvent(ev);
+            }
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY = ev.getRawY();
+                    dragging = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    float dy = ev.getRawY() - downY;
+                    if (!dragging && dy > slop && !canScrollVertically(-1)) {
+                        dragging = true;
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    dragging = false;
+                    break;
+                default:
+                    break;
+            }
+            return super.onInterceptTouchEvent(ev);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (!dragging) {
+                return super.onTouchEvent(ev);
+            }
+            int screenH = Math.max(1, container.getHeight());
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    float dy = Math.max(0f, ev.getRawY() - downY);
+                    root.setTranslationY(dy);
+                    home.setAlpha(Math.min(1f, dy / screenH));
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    dragging = false;
+                    boolean close = root.getTranslationY() > screenH * 0.18f;
+                    setListShown(!close, true);
+                    return true;
+                default:
+                    return super.onTouchEvent(ev);
+            }
+        }
     }
 }
 '''
@@ -1733,9 +1795,9 @@ import android.view.ViewConfiguration;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
@@ -1763,13 +1825,13 @@ public class RecentActivity extends Activity {
         goBack = getIntent().getBooleanExtra("back", false);
 
         list = new LinearLayout(this);
-        list.setGravity(Gravity.CENTER_VERTICAL);
-        list.setPadding(dp(24), dp(16), dp(24), dp(72));
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(24), dp(16), dp(24), dp(96));
         list.setClipChildren(false);
         list.setClipToPadding(false);
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipChildren(false);
         scroll.addView(list);
 
@@ -1826,13 +1888,70 @@ public class RecentActivity extends Activity {
 
     /** Tombol Recent ditekan lagi: kartu terdepan membesar lalu aplikasinya dibuka. */
     private void returnToLast() {
-        if (list.getChildCount() == 0 || !(list.getChildAt(0).getTag() instanceof String)) {
+        List<View> all = cards();
+        if (all.isEmpty() || !(all.get(0).getTag() instanceof String)) {
             home();
             return;
         }
-        View card = list.getChildAt(0);
+        View card = all.get(0);
         card.animate().scaleX(1.5f).scaleY(1.5f).setDuration(180)
                 .withEndAction(() -> open(card, (String) card.getTag())).start();
+    }
+
+    /** Kartu-kartu yang sedang tampil, diratakan dari baris-baris 2 kolom. */
+    private List<View> cards() {
+        List<View> out = new ArrayList<>();
+        for (int r = 0; r < list.getChildCount(); r++) {
+            View child = list.getChildAt(r);
+            if (!(child instanceof LinearLayout)) {
+                continue;
+            }
+            LinearLayout row = (LinearLayout) child;
+            for (int c = 0; c < row.getChildCount(); c++) {
+                out.add(row.getChildAt(c));
+            }
+        }
+        return out;
+    }
+
+    /** Menata ulang kartu yang tersisa ke baris-baris 2 kolom setelah salah satu ditutup. */
+    private void reflow() {
+        List<View> remaining = cards();
+        for (View card : remaining) {
+            ((LinearLayout) card.getParent()).removeView(card);
+        }
+        list.removeAllViews();
+        for (View card : remaining) {
+            appendCard(card);
+            card.setAlpha(0f);
+            card.animate().alpha(1f).setDuration(180).start();
+        }
+    }
+
+    /** Menambahkan kartu ke baris berjalan (maksimal 2 per baris), lalu baris baru bila penuh. */
+    private void appendCard(View card) {
+        LinearLayout row = null;
+        if (list.getChildCount() > 0) {
+            LinearLayout last = (LinearLayout) list.getChildAt(list.getChildCount() - 1);
+            if (last.getChildCount() < 2) {
+                row = last;
+            }
+        }
+        if (row == null) {
+            row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setClipChildren(false);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+            if (list.getChildCount() > 0) {
+                rowParams.topMargin = dp(16);
+            }
+            list.addView(row, rowParams);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        if (row.getChildCount() == 1) {
+            params.leftMargin = dp(16);
+        }
+        row.addView(card, params);
     }
 
     private void open(View card, String pkg) {
@@ -1850,8 +1969,9 @@ public class RecentActivity extends Activity {
     }
 
     private void enter() {
-        for (int i = 0; i < list.getChildCount(); i++) {
-            View card = list.getChildAt(i);
+        List<View> all = cards();
+        for (int i = 0; i < all.size(); i++) {
+            View card = all.get(i);
             card.setAlpha(0f);
             card.setTranslationY(dp(60));
             card.setScaleX(0.9f);
@@ -1967,7 +2087,7 @@ public class RecentActivity extends Activity {
             preview.setImageDrawable(iconOf(pm, pkg));
             preview.setScaleType(ImageView.ScaleType.CENTER);
         }
-        LinearLayout.LayoutParams shotParams = new LinearLayout.LayoutParams(MATCH, dp(360));
+        LinearLayout.LayoutParams shotParams = new LinearLayout.LayoutParams(MATCH, dp(260));
         shotParams.topMargin = dp(8);
         card.addView(preview, shotParams);
 
@@ -1978,9 +2098,7 @@ public class RecentActivity extends Activity {
             return true;
         });
         swipeUp(card, pkg);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(200), WRAP);
-        params.rightMargin = dp(12);
-        list.addView(card, params);
+        appendCard(card);
     }
 
     private void swipeUp(final View card, final String pkg) {
@@ -2053,16 +2171,8 @@ public class RecentActivity extends Activity {
 
     private void remove(View card, String pkg) {
         close(pkg);
-        int index = list.indexOfChild(card);
-        int gap = card.getWidth() + dp(12);
-        list.removeView(card);
-        // kartu di kanan bergeser halus mengisi celah
-        for (int i = index; i >= 0 && i < list.getChildCount(); i++) {
-            View next = list.getChildAt(i);
-            next.setTranslationX(gap);
-            next.animate().translationX(0f).setStartDelay(0).setDuration(220)
-                    .withEndAction(null).start();
-        }
+        ((LinearLayout) card.getParent()).removeView(card);
+        reflow();
         if (list.getChildCount() == 0) {
             done();
         }
@@ -2075,13 +2185,13 @@ public class RecentActivity extends Activity {
         busy = true;
         // semua yang dipakai sebelum saat ini dianggap tertutup, termasuk yang tidak terlihat di daftar
         closed.edit().putLong("__all", System.currentTimeMillis()).apply();
-        int count = list.getChildCount();
-        for (int i = 0; i < count; i++) {
-            View card = list.getChildAt(i);
+        List<View> all = cards();
+        for (int i = 0; i < all.size(); i++) {
+            View card = all.get(i);
             close((String) card.getTag());
             fly(card, 60L * i, null);
         }
-        list.postDelayed(this::done, 60L * count + 200);
+        list.postDelayed(this::done, 60L * all.size() + 200);
     }
 
     private void resetButton() {
