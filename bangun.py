@@ -58,6 +58,8 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
 
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -86,6 +88,25 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
             android:name=".SettingsActivity"
             android:exported="false"
             android:theme="@style/T" />
+        <activity
+            android:name=".RecentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/T" />
+        <service
+            android:name=".RecentService"
+            android:exported="true"
+            android:label="Recent ringan"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/recent_service" />
+        </service>
     </application>
 </manifest>
 '''
@@ -676,7 +697,9 @@ FILES["app/src/main/java/id/launcher/SettingsActivity.java"] = r'''package id.la
 import android.animation.AnimatorInflater;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.provider.Settings;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -927,12 +950,28 @@ public class SettingsActivity extends Activity {
         });
         home.addView(row("Riwayat Sering dibuka", "Hitung ulang dari nol", clear));
 
+        section("RECENT APPS");
+        LinearLayout recent = card();
+        recent.addView(row("1. Akses penggunaan", "Untuk membaca aplikasi terakhir",
+                button("Buka", Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+        recent.addView(row("2. Aksesibilitas", "Aktifkan Recent ringan",
+                button("Buka", Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+
         section("TENTANG");
         LinearLayout about = card();
         TextView info = text("Launcher ringan. Tanpa iklan, tanpa izin internet, "
                 + "data hanya tersimpan di HP ini.", 13, dim, false);
         info.setPadding(0, dp(8), 0, dp(8));
         about.addView(info);
+    }
+
+    private TextView button(String label, final String action) {
+        TextView view = text(label, 13, onAccent, true);
+        view.setPadding(dp(16), dp(8), dp(16), dp(8));
+        view.setBackground(round(accent, 10));
+        pressable(view);
+        view.setOnClickListener(v -> startActivity(new Intent(action)));
+        return view;
     }
 
     /** Bagian-bagian halaman muncul bergantian dari bawah. */
@@ -1035,6 +1074,160 @@ FILES["app/src/main/res/animator/press.xml"] = r'''<?xml version="1.0" encoding=
         </set>
     </item>
 </selector>
+'''
+
+FILES["app/src/main/res/values/strings.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recent_desc">Mendeteksi saat tombol Recent ditekan, lalu menampilkan daftar aplikasi ringan. Isi layar tidak dibaca.</string>
+</resources>
+'''
+
+FILES["app/src/main/res/xml/recent_service.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/recent_desc"
+    android:notificationTimeout="50" />
+'''
+
+FILES["app/src/main/java/id/launcher/RecentService.java"] = r'''package id.launcher;
+
+import android.accessibilityservice.AccessibilityService;
+import android.content.Intent;
+import android.view.accessibility.AccessibilityEvent;
+
+public class RecentService extends AccessibilityService {
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        CharSequence name = event.getClassName();
+        // layar Recent bawaan, mis. com.android.quickstep.RecentsActivity
+        if (name == null || !name.toString().contains("Recents")) {
+            return;
+        }
+        startActivity(new Intent(this, RecentActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+    }
+
+    @Override
+    public void onInterrupt() {
+    }
+}
+'''
+
+FILES["app/src/main/java/id/launcher/RecentActivity.java"] = r'''package id.launcher;
+
+import android.app.Activity;
+import android.app.usage.UsageStats;
+import android.app.usage.UsageStatsManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+public class RecentActivity extends Activity {
+    private LinearLayout list;
+    private boolean night;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        night = Cfg.night(this);
+        list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setGravity(Gravity.BOTTOM);
+        list.setPadding(dp(16), dp(16), dp(16), dp(16));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Cfg.scrim(night, 0.8f));
+        scroll.addView(list);
+        setContentView(scroll);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        fill();
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void fill() {
+        list.removeAllViews();
+        PackageManager pm = getPackageManager();
+        UsageStatsManager usage = (UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
+        long now = System.currentTimeMillis();
+        List<UsageStats> stats = new ArrayList<>(
+                usage.queryAndAggregateUsageStats(now - 24L * 3600 * 1000, now).values());
+        Collections.sort(stats, (a, b) -> Long.compare(b.getLastTimeUsed(), a.getLastTimeUsed()));
+        int count = 0;
+        for (UsageStats item : stats) {
+            String pkg = item.getPackageName();
+            Intent open = pm.getLaunchIntentForPackage(pkg);
+            if (open == null || pkg.equals(getPackageName()) || item.getTotalTimeInForeground() == 0) {
+                continue;
+            }
+            try {
+                add(pm, pkg, open);
+            } catch (PackageManager.NameNotFoundException ignored) {
+                continue;
+            }
+            if (++count == 8) {
+                break;
+            }
+        }
+        if (count == 0) {
+            TextView hint = new TextView(this);
+            hint.setText("Belum ada data. Ketuk untuk memberi Akses penggunaan.");
+            hint.setTextColor(Cfg.fg(night));
+            hint.setTextSize(16);
+            hint.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+            list.addView(hint);
+        }
+    }
+
+    private void add(PackageManager pm, String pkg, Intent open)
+            throws PackageManager.NameNotFoundException {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(10), dp(14), dp(10));
+        row.setBackground(Cfg.glass(night, getResources().getDisplayMetrics().density, 16));
+        ImageView icon = new ImageView(this);
+        icon.setImageDrawable(pm.getApplicationIcon(pkg));
+        row.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        TextView name = new TextView(this);
+        name.setText(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+        name.setTextSize(16);
+        name.setTextColor(Cfg.fg(night));
+        name.setPadding(dp(14), 0, 0, 0);
+        row.addView(name);
+        row.setOnClickListener(v -> {
+            startActivity(open);
+            finish();
+        });
+        // tahan lama: App info (untuk Paksa berhenti)
+        row.setOnLongClickListener(v -> {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", pkg, null)));
+            return true;
+        });
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        list.addView(row, params);
+    }
+}
 '''
 
 for name, content in FILES.items():
