@@ -2056,6 +2056,11 @@ public class BrowserActivity extends Activity {
         s.setAllowContentAccess(false);
         s.setSupportMultipleWindows(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        // Samarkan WebView jadi Chrome seluler biasa (penanda "wv" memicu cek bot YouTube/Google)
+        s.setUserAgentString(s.getUserAgentString().replace("; wv", "").replace(" Version/4.0", ""));
+        android.webkit.CookieManager cookies = android.webkit.CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        cookies.setAcceptThirdPartyCookies(web, true);
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int progress) {
@@ -2100,7 +2105,7 @@ public class BrowserActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
         updateShield();
-        web.loadUrl("https://duckduckgo.com");
+        web.loadUrl("https://www.google.com");
     }
 
     private void updateShield() {
@@ -2118,7 +2123,7 @@ public class BrowserActivity extends Activity {
         } else if (!text.contains(" ") && text.contains(".")) {
             url = "https://" + text;
         } else {
-            url = "https://duckduckgo.com/?q=" + Uri.encode(text);
+            url = "https://www.google.com/search?q=" + Uri.encode(text);
         }
         web.loadUrl(url);
     }
@@ -2134,6 +2139,7 @@ public class BrowserActivity extends Activity {
 
     @Override
     protected void onPause() {
+        android.webkit.CookieManager.getInstance().flush();
         web.onPause();
         super.onPause();
     }
@@ -2156,6 +2162,12 @@ public class BrowserActivity extends Activity {
 FILES["app/src/main/java/id/launcher/IptvActivity.java"] = r'''package id.launcher;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.text.TextUtils;
+import android.view.MotionEvent;
+import android.widget.Toast;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -2189,6 +2201,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -2218,6 +2231,24 @@ public class IptvActivity extends Activity {
     private boolean night;
     private float density;
     private File cache;
+    private LinearLayout hud;
+    private TextView qualityBtn;
+    private TextView audioBtn;
+    private MediaPlayer mp;
+    private final List<Variant> variants = new ArrayList<>();
+    private int current = -1;
+    private int playId;
+    private int quality = -1;
+    private String masterUrl = "";
+    private float downX;
+    private float downY;
+    private final Runnable hideHud = () -> hud.setVisibility(View.GONE);
+
+    static class Variant {
+        String label;
+        String url;
+        long bw;
+    }
 
     private int dp(int value) {
         return Math.round(value * density);
@@ -2339,7 +2370,7 @@ public class IptvActivity extends Activity {
         ListView list = new ListView(this);
         list.setDivider(null);
         list.setAdapter(adapter);
-        list.setOnItemClickListener((parent, view, position, id) -> play(shown.get(position)));
+        list.setOnItemClickListener((parent, view, position, id) -> play(position));
         LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         listParams.topMargin = dp(8);
@@ -2355,17 +2386,42 @@ public class IptvActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         spinner = new ProgressBar(this);
         player.addView(spinner, new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER));
+        hud = new LinearLayout(this);
+        hud.setOrientation(LinearLayout.HORIZONTAL);
+        hud.setGravity(Gravity.CENTER_VERTICAL);
+        hud.setBackgroundColor(0x99000000);
         title = new TextView(this);
         title.setTextColor(Color.WHITE);
         title.setTextSize(15);
-        title.setBackgroundColor(0x99000000);
-        title.setPadding(dp(16), dp(14), dp(16), dp(14));
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(dp(16), dp(14), dp(8), dp(14));
         title.setOnClickListener(v -> stop());
-        player.addView(title, new FrameLayout.LayoutParams(
+        hud.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        qualityBtn = hudButton("Gambar");
+        qualityBtn.setOnClickListener(v -> pickQuality());
+        hud.addView(qualityBtn);
+        audioBtn = hudButton("Audio");
+        audioBtn.setOnClickListener(v -> pickAudio());
+        hud.addView(audioBtn);
+        player.addView(hud, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
-        player.setOnClickListener(v -> title.setVisibility(
-                title.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
-        video.setOnPreparedListener(mp -> spinner.setVisibility(View.GONE));
+        // kiri = sebelumnya, kanan = berikutnya, tengah = tampil/sembunyi HUD
+        player.setOnTouchListener((v, e) -> {
+            int action = e.getAction();
+            if (action == MotionEvent.ACTION_DOWN) {
+                downX = e.getX();
+                downY = e.getY();
+            } else if (action == MotionEvent.ACTION_UP
+                    && Math.abs(e.getX() - downX) < dp(24) && Math.abs(e.getY() - downY) < dp(24)) {
+                tap(e.getX(), v.getWidth());
+            }
+            return true;
+        });
+        video.setOnPreparedListener(m -> {
+            mp = m;
+            spinner.setVisibility(View.GONE);
+        });
         video.setOnInfoListener((mp, what, extra) -> {
             if (what == android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START) {
                 spinner.setVisibility(View.VISIBLE);
@@ -2377,7 +2433,7 @@ public class IptvActivity extends Activity {
         });
         video.setOnErrorListener((mp, what, extra) -> {
             spinner.setVisibility(View.GONE);
-            title.setVisibility(View.VISIBLE);
+            showHud(false);
             title.setText("\u2039  Gagal diputar (siaran mati atau format tidak didukung)");
             return true;
         });
@@ -2492,109 +2548,121 @@ public class IptvActivity extends Activity {
         adapter.notifyDataSetChanged();
     }
 
-    private void play(Channel channel) {
+    private TextView hudButton(String label) {
+        TextView b = new TextView(this);
+        b.setText(label);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(13);
+        b.setPadding(dp(12), dp(8), dp(12), dp(8));
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(0x33FFFFFF);
+        g.setCornerRadius(dp(10));
+        b.setBackground(g);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.rightMargin = dp(8);
+        b.setLayoutParams(p);
+        return b;
+    }
+
+    private void showHud(boolean auto) {
+        ui.removeCallbacks(hideHud);
+        hud.setVisibility(View.VISIBLE);
+        if (auto) {
+            ui.postDelayed(hideHud, 4000);
+        }
+    }
+
+    private void tap(float x, int width) {
+        if (x < width / 3f) {
+            step(-1);
+        } else if (x > width * 2f / 3f) {
+            step(1);
+        } else if (hud.getVisibility() == View.VISIBLE) {
+            ui.removeCallbacks(hideHud);
+            hud.setVisibility(View.GONE);
+        } else {
+            showHud(true);
+        }
+    }
+
+    private void step(int direction) {
+        int n = shown.size();
+        if (n == 0) {
+            return;
+        }
+        int from = current < 0 ? 0 : current;
+        play((from + direction + n) % n);
+    }
+
+    private void play(int index) {
+        Channel channel = shown.get(index);
+        current = index;
+        int id = ++playId;
+        variants.clear();
+        quality = -1;
+        mp = null;
+        masterUrl = channel.url;
         player.setVisibility(View.VISIBLE);
-        title.setVisibility(View.VISIBLE);
         title.setText("\u2039  " + channel.name);
         spinner.setVisibility(View.VISIBLE);
+        showHud(true);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         video.setVideoURI(Uri.parse(channel.url));
         video.start();
+        loadVariants(channel.url, id);
     }
 
     private void stop() {
+        playId++;
+        ui.removeCallbacks(hideHud);
+        mp = null;
         video.stopPlayback();
         player.setVisibility(View.GONE);
         getWindow().getDecorView().setSystemUiVisibility(0);
     }
 
-    @Override
-    public void onBackPressed() {
-        if (player.getVisibility() == View.VISIBLE) {
-            stop();
-        } else {
-            finish();
+    /** Ambil daftar kualitas dari playlist HLS induk (jika ada). */
+    private void loadVariants(final String url, final int id) {
+        if (!url.toLowerCase(Locale.ROOT).contains("m3u8")) {
+            return;
+        }
+        new Thread(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(8000);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0");
+                String text = new String(readLimited(c.getInputStream(), 300000), "UTF-8");
+                if (!text.contains("#EXT-X-STREAM-INF")) {
+                    return;
+                }
+                List<Variant> found = parseVariants(text, c.getURL());
+                ui.post(() -> {
+                    if (id == playId) {
+                        variants.clear();
+                        variants.addAll(found);
+                    }
+                });
+            } catch (Exception ignored) {
+                // tanpa daftar kualitas: tetap diputar otomatis
+            }
+        }).start();
+    }
+
+    private static byte[] readLimited(InputStream in, int max) throws IOException {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while (out.size() < max && (n = in.read(buffer)) > 0) {
+                out.write(buffer, 0, n);
+            }
+            return out.toByteArray();
+        } finally {
+            in.close();
         }
     }
 
-    @Override
-    protected void onPause() {
-        if (player.getVisibility() == View.VISIBLE) {
-            video.pause();
-        }
-        super.onPause();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (player.getVisibility() == View.VISIBLE) {
-            video.start();
-        }
-    }
-
-    @Override
-    protected void onDestroy() {
-        video.stopPlayback();
-        super.onDestroy();
-    }
-}
-'''
-
-for name, content in FILES.items():
-    path = Path("proyek") / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-import base64
-KEYSTORE = """
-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
-"""
-Path("proyek/app/debug.keystore").write_bytes(base64.b64decode(KEYSTORE))
-print(f"{len(FILES)} file dibuat di proyek/")
+    private static String at
