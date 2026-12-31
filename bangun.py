@@ -1735,7 +1735,7 @@ public class RecentActivity extends Activity {
             String pkg = item.getPackageName();
             if (pm.getLaunchIntentForPackage(pkg) == null || pkg.equals(getPackageName())
                     || item.getTotalTimeInForeground() == 0
-                    || item.getLastTimeUsed() <= closed.getLong(pkg, 0)) {
+                    || item.getLastTimeUsed() <= Math.max(closed.getLong(pkg, 0), closed.getLong("__all", 0))) {
                 continue;
             }
             items.add(new Object[]{pkg, item.getLastTimeUsed()});
@@ -1743,7 +1743,7 @@ public class RecentActivity extends Activity {
         SharedPreferences own = getSharedPreferences("internal_recent", MODE_PRIVATE);
         for (String key : INTERNAL) {
             long t = own.getLong(key, 0);
-            if (t > closed.getLong(key, 0)) {
+            if (t > Math.max(closed.getLong(key, 0), closed.getLong("__all", 0))) {
                 items.add(new Object[]{key, t});
             }
         }
@@ -1927,6 +1927,8 @@ public class RecentActivity extends Activity {
             return;
         }
         busy = true;
+        // semua yang dipakai sebelum saat ini dianggap tertutup, termasuk yang tidak terlihat di daftar
+        closed.edit().putLong("__all", System.currentTimeMillis()).apply();
         int count = list.getChildCount();
         for (int i = 0; i < count; i++) {
             View card = list.getChildAt(i);
