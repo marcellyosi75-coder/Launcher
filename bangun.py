@@ -85,7 +85,7 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
         <activity
             android:name=".SettingsActivity"
             android:exported="false"
-            android:theme="@style/S" />
+            android:theme="@style/T" />
     </application>
 </manifest>
 '''
@@ -93,7 +93,6 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
 FILES["app/src/main/res/values/styles.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="T" parent="android:Theme.Wallpaper.NoTitleBar" />
-    <style name="S" parent="android:Theme.DeviceDefault.Light.NoActionBar" />
 </resources>
 '''
 
@@ -114,6 +113,9 @@ FILES["app/src/main/res/drawable/ic.xml"] = r'''<?xml version="1.0" encoding="ut
 
 FILES["app/src/main/java/id/launcher/MainActivity.java"] = r'''package id.launcher;
 
+import android.animation.AnimatorInflater;
+import android.animation.LayoutTransition;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
@@ -125,11 +127,9 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
-import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -142,6 +142,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.GridView;
@@ -171,19 +172,21 @@ public class MainActivity extends Activity {
     private final List<App> all = new ArrayList<>();
     private final List<App> shown = new ArrayList<>();
     private SharedPreferences prefs;
+    private LinearLayout root;
     private EditText search;
     private GridView grid;
     private LinearLayout card;
     private LinearLayout cardRow;
     private BaseAdapter adapter;
     private float density;
+    private boolean night;
     private int fg;
     private int dim;
-    private int panel;
-    private boolean night;
     private boolean listMode;
     private int columns = 4;
     private boolean showFreq = true;
+    private float scrollLevel;
+    private float focusLevel;
 
     private final BroadcastReceiver packages = new BroadcastReceiver() {
         @Override
@@ -196,13 +199,12 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("usage", MODE_PRIVATE);
-        loadSettings();
         density = getResources().getDisplayMetrics().density;
         night = Cfg.night(this);
-        fg = night ? 0xFFF1F1F3 : 0xFF15161A;
-        dim = night ? 0xFFB4B6BE : 0xFF4A4C54;
-        panel = night ? 0xD91A1C21 : 0xE6FFFFFF;
-        buildUi(night);
+        fg = Cfg.fg(night);
+        dim = Cfg.dim(night);
+        loadSettings();
+        buildUi();
 
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_PACKAGE_ADDED);
@@ -215,6 +217,7 @@ public class MainActivity extends Activity {
             registerReceiver(packages, filter);
         }
         reload();
+        applyGlass();
     }
 
     @Override
@@ -224,11 +227,17 @@ public class MainActivity extends Activity {
             recreate();
             return;
         }
+        boolean oldList = listMode;
+        int oldColumns = columns;
         loadSettings();
         for (App app : all) {
             app.count = prefs.getInt(app.pkg, 0);
         }
-        applySettings();
+        if (oldList != listMode || oldColumns != columns) {
+            applySettings();
+        } else {
+            refreshCard();
+        }
     }
 
     @Override
@@ -258,13 +267,6 @@ public class MainActivity extends Activity {
         return Math.round(value * density);
     }
 
-    private GradientDrawable round(int color, int radius) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(color);
-        shape.setCornerRadius(dp(radius));
-        return shape;
-    }
-
     private TextView text(String value, int sp, int color, boolean bold) {
         TextView view = new TextView(this);
         view.setText(value);
@@ -276,11 +278,25 @@ public class MainActivity extends Activity {
         return view;
     }
 
-    private void buildUi(boolean night) {
-        LinearLayout root = new LinearLayout(this);
+    private void loadSettings() {
+        SharedPreferences cfg = Cfg.s(this);
+        listMode = cfg.getBoolean("list", false);
+        columns = cfg.getInt("cols", 4);
+        showFreq = cfg.getBoolean("freq", true);
+    }
+
+    /** Pekatnya lapisan dan blur mengikuti gulir dan fokus pencarian. */
+    private void applyGlass() {
+        float level = Math.max(scrollLevel, focusLevel);
+        root.setBackgroundColor(Cfg.scrim(night, level));
+        Cfg.blur(getWindow(), level, density);
+    }
+
+    private void buildUi() {
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(night ? 0x99000000 : 0x40FFFFFF);
         root.setPadding(dp(12), dp(12), dp(12), 0);
+        root.setLayoutTransition(new LayoutTransition());
 
         search = new EditText(this);
         search.setHint("Cari aplikasi");
@@ -289,7 +305,7 @@ public class MainActivity extends Activity {
         search.setSingleLine(true);
         search.setImeOptions(EditorInfo.IME_ACTION_GO);
         search.setPadding(dp(16), dp(10), dp(16), dp(10));
-        search.setBackground(round(panel, 14));
+        search.setBackground(Cfg.glass(night, density, 14));
         search.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -310,6 +326,16 @@ public class MainActivity extends Activity {
             }
             return true;
         });
+        search.setOnFocusChangeListener((view, hasFocus) -> {
+            ValueAnimator animator = ValueAnimator.ofFloat(focusLevel, hasFocus ? 1f : 0f);
+            animator.setDuration(220);
+            animator.addUpdateListener(a -> {
+                focusLevel = (Float) a.getAnimatedValue();
+                applyGlass();
+            });
+            animator.start();
+        });
+
         LinearLayout searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -317,8 +343,12 @@ public class MainActivity extends Activity {
         TextView more = text("\u22ee", 22, fg, true);
         more.setGravity(Gravity.CENTER);
         more.setPadding(dp(16), dp(8), dp(16), dp(8));
-        more.setBackground(round(panel, 14));
-        more.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
+        more.setBackground(Cfg.glass(night, density, 14));
+        more.setStateListAnimator(AnimatorInflater.loadStateListAnimator(this, R.animator.press));
+        more.setOnClickListener(v -> {
+            startActivity(new Intent(this, SettingsActivity.class));
+            overridePendingTransition(R.anim.in_right, R.anim.out_left);
+        });
         LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(WRAP, WRAP);
         moreParams.leftMargin = dp(8);
         searchRow.addView(more, moreParams);
@@ -327,7 +357,7 @@ public class MainActivity extends Activity {
         card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(12), dp(12), dp(8));
-        card.setBackground(round(panel, 18));
+        card.setBackground(Cfg.glass(night, density, 18));
         card.addView(text("Sering dibuka", 14, fg, true));
         cardRow = new LinearLayout(this);
         cardRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -362,18 +392,50 @@ public class MainActivity extends Activity {
         grid = new GridView(this);
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         grid.setSelector(new ColorDrawable(0x00000000));
-        grid.setAdapter(adapter);
-        applySettings();
+        grid.setVerticalScrollBarEnabled(false);
         grid.setOnItemClickListener((parent, view, position, id) -> launch(shown.get(position)));
         grid.setOnItemLongClickListener((parent, view, position, id) -> {
             menu(shown.get(position));
             return true;
+        });
+        grid.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(AbsListView view, int scrollState) {
+            }
+
+            @Override
+            public void onScroll(AbsListView view, int first, int visible, int total) {
+                View top = view.getChildAt(0);
+                if (top == null) {
+                    scrollLevel = 0f;
+                } else {
+                    int perRow = Math.max(1, listMode ? 1 : columns);
+                    int rowHeight = top.getHeight() + dp(listMode ? 2 : 8);
+                    int offset = (first / perRow) * rowHeight - top.getTop();
+                    scrollLevel = Math.max(0f, Math.min(1f, offset / (float) dp(220)));
+                }
+                applyGlass();
+            }
         });
         LinearLayout.LayoutParams gridParams = new LinearLayout.LayoutParams(MATCH, 0, 1f);
         gridParams.topMargin = dp(12);
         root.addView(grid, gridParams);
 
         setContentView(root);
+        // fokus awal di luar kolom pencarian supaya keyboard dan lapisan tidak aktif sendiri
+        root.setFocusable(true);
+        root.setFocusableInTouchMode(true);
+        root.requestFocus();
+        applySettings();
+    }
+
+    private void applySettings() {
+        grid.setNumColumns(listMode ? 1 : columns);
+        grid.setVerticalSpacing(dp(listMode ? 2 : 8));
+        grid.setAdapter(adapter);
+        grid.setAlpha(0f);
+        grid.animate().alpha(1f).setDuration(200).start();
+        refreshCard();
     }
 
     private View cell(App app, boolean withCount, boolean row, View reuse) {
@@ -384,6 +446,7 @@ public class MainActivity extends Activity {
         if (view == null) {
             view = new LinearLayout(this);
             view.setTag(row);
+            view.setStateListAnimator(AnimatorInflater.loadStateListAnimator(this, R.animator.press));
             ImageView icon = new ImageView(this);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
             TextView name = text("", row ? 16 : 12, fg, false);
@@ -525,26 +588,12 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void applySettings() {
-        grid.setNumColumns(listMode ? 1 : columns);
-        grid.setVerticalSpacing(dp(listMode ? 2 : 8));
-        grid.setAdapter(adapter);
-        refreshCard();
-    }
-
-    private void loadSettings() {
-        SharedPreferences cfg = Cfg.s(this);
-        listMode = cfg.getBoolean("list", false);
-        columns = cfg.getInt("cols", 4);
-        showFreq = cfg.getBoolean("freq", true);
-    }
-
     private void hideKeyboard() {
         InputMethodManager manager = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         if (manager != null) {
             manager.hideSoftInputFromWindow(search.getWindowToken(), 0);
         }
-        search.clearFocus();
+        root.requestFocus();
     }
 }
 '''
@@ -555,6 +604,9 @@ FILES["app/src/main/java/id/launcher/Cfg.java"] = r'''package id.launcher;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.view.Window;
 
 final class Cfg {
     private Cfg() {
@@ -576,26 +628,63 @@ final class Cfg {
         return (context.getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
     }
+
+    static int fg(boolean night) {
+        return night ? 0xFFF4F4F6 : 0xFF111216;
+    }
+
+    static int dim(boolean night) {
+        return night ? 0xFFC3C5CC : 0xFF3F4148;
+    }
+
+    /** Lapisan di atas wallpaper. level 0..1: makin besar makin pekat (teks makin jelas). */
+    static int scrim(boolean night, float level) {
+        float from = night ? 0x66 : 0xB0;
+        float to = night ? 0xBB : 0xEE;
+        float t = Math.max(0f, Math.min(1f, level));
+        int alpha = Math.round(from + (to - from) * t);
+        return (alpha << 24) | (night ? 0x000000 : 0xFFFFFF);
+    }
+
+    /** Panel kaca: gradasi tipis, tepi terang, sudut bulat. */
+    static GradientDrawable glass(boolean night, float density, int radiusDp) {
+        int[] colors = night
+                ? new int[]{0x45FFFFFF, 0x26FFFFFF}
+                : new int[]{0xE6FFFFFF, 0xBFFFFFFF};
+        GradientDrawable shape = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors);
+        shape.setCornerRadius(radiusDp * density);
+        shape.setStroke(Math.max(1, Math.round(density)), night ? 0x40FFFFFF : 0x24000000);
+        return shape;
+    }
+
+    /** Blur wallpaper di belakang jendela. Hanya Android 12+; di bawah itu diabaikan. */
+    static void blur(Window window, float level, float density) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                window.setBackgroundBlurRadius(Math.round(level * 26 * density));
+            } catch (Throwable ignored) {
+                // perangkat tanpa dukungan blur
+            }
+        }
+    }
 }
 '''
 
-FILES["app/src/main/res/values-night/styles.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <style name="S" parent="android:Theme.DeviceDefault.NoActionBar" />
-</resources>
-'''
 
 FILES["app/src/main/java/id/launcher/SettingsActivity.java"] = r'''package id.launcher;
 
+import android.animation.AnimatorInflater;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -614,11 +703,11 @@ public class SettingsActivity extends Activity {
     private float density;
     private int fg;
     private int dim;
-    private int bg;
-    private int panel;
     private final int accent = 0xFFE0A458;
     private final int onAccent = 0xFF1A1C21;
+    private ScrollView scroll;
     private LinearLayout page;
+    private View columnRow;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -626,30 +715,34 @@ public class SettingsActivity extends Activity {
         cfg = Cfg.s(this);
         night = Cfg.night(this);
         density = getResources().getDisplayMetrics().density;
-        fg = night ? 0xFFF1F1F3 : 0xFF15161A;
-        dim = night ? 0xFF9A9CA5 : 0xFF5A5C64;
-        bg = night ? 0xFF101114 : 0xFFF3F3F6;
-        panel = night ? 0xFF1C1E24 : 0xFFFFFFFF;
+        fg = Cfg.fg(night);
+        dim = Cfg.dim(night);
 
-        getWindow().setStatusBarColor(bg);
-        getWindow().setNavigationBarColor(bg);
-        if (!night) {
-            int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            if (Build.VERSION.SDK_INT >= 26) {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            }
-            getWindow().getDecorView().setSystemUiVisibility(flags);
-        }
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(bg);
+        scroll = new ScrollView(this);
         scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(16), dp(8), dp(16), dp(32));
         scroll.addView(page, new ViewGroup.LayoutParams(MATCH, WRAP));
         setContentView(scroll);
-        render();
+        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> glass(y / (float) dp(160)));
+        glass(0f);
+
+        build();
+        enter();
+    }
+
+    @Override
+    public void finish() {
+        super.finish();
+        overridePendingTransition(R.anim.in_left, R.anim.out_right);
+    }
+
+    private void glass(float level) {
+        float shown = Math.max(0.4f, level);
+        scroll.setBackgroundColor(Cfg.scrim(night, shown));
+        Cfg.blur(getWindow(), shown, density);
     }
 
     private int dp(int value) {
@@ -674,6 +767,10 @@ public class SettingsActivity extends Activity {
         return view;
     }
 
+    private void pressable(View view) {
+        view.setStateListAnimator(AnimatorInflater.loadStateListAnimator(this, R.animator.press));
+    }
+
     private void section(String title) {
         TextView label = text(title, 13, dim, true);
         label.setPadding(dp(8), 0, 0, 0);
@@ -686,7 +783,7 @@ public class SettingsActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(8), dp(16), dp(8));
-        card.setBackground(round(panel, 18));
+        card.setBackground(Cfg.glass(night, density, 18));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
         params.topMargin = dp(8);
         page.addView(card, params);
@@ -711,36 +808,80 @@ public class SettingsActivity extends Activity {
         return row;
     }
 
+    /** Pilihan dengan penanda yang bergeser halus ke pilihan baru. */
     private View segmented(String[] labels, int selected, final Pick pick) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.HORIZONTAL);
-        box.setBackground(round(night ? 0xFF2A2D35 : 0xFFE6E6EB, 12));
-        box.setPadding(dp(3), dp(3), dp(3), dp(3));
+        final FrameLayout box = new FrameLayout(this);
+        box.setBackground(round(night ? 0x33FFFFFF : 0x1F000000, 12));
+
+        final View pill = new View(this);
+        pill.setBackground(round(accent, 10));
+        FrameLayout.LayoutParams pillParams = new FrameLayout.LayoutParams(0, MATCH);
+        pillParams.topMargin = dp(3);
+        pillParams.bottomMargin = dp(3);
+        box.addView(pill, pillParams);
+
+        final LinearLayout items = new LinearLayout(this);
+        items.setOrientation(LinearLayout.HORIZONTAL);
+        items.setPadding(dp(3), dp(3), dp(3), dp(3));
+        box.addView(items, new FrameLayout.LayoutParams(WRAP, WRAP));
+
+        final TextView[] views = new TextView[labels.length];
+        final int[] current = {selected};
         for (int i = 0; i < labels.length; i++) {
             final int index = i;
-            boolean on = i == selected;
-            TextView item = text(labels[i], 13, on ? onAccent : fg, on);
+            TextView item = text(labels[i], 13, i == selected ? onAccent : fg, true);
             item.setGravity(Gravity.CENTER);
             item.setPadding(dp(12), dp(7), dp(12), dp(7));
-            if (on) {
-                item.setBackground(round(accent, 10));
-            }
+            pressable(item);
             item.setOnClickListener(v -> {
+                if (index == current[0]) {
+                    return;
+                }
+                current[0] = index;
+                for (int k = 0; k < views.length; k++) {
+                    views[k].setTextColor(k == index ? onAccent : fg);
+                }
+                movePill(pill, items, views[index], true);
                 pick.on(index);
-                render();
             });
-            box.addView(item, new LinearLayout.LayoutParams(WRAP, WRAP));
+            views[i] = item;
+            items.addView(item, new LinearLayout.LayoutParams(WRAP, WRAP));
         }
+        items.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
+                movePill(pill, items, views[current[0]], false));
         return box;
     }
 
-    private void render() {
-        page.removeAllViews();
+    private void movePill(final View pill, LinearLayout items, View target, boolean animate) {
+        final float toX = items.getLeft() + target.getLeft();
+        final int toWidth = target.getWidth();
+        final FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) pill.getLayoutParams();
+        if (!animate || params.width == 0) {
+            params.width = toWidth;
+            pill.setLayoutParams(params);
+            pill.setTranslationX(toX);
+            return;
+        }
+        final float fromX = pill.getTranslationX();
+        final int fromWidth = params.width;
+        ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(260);
+        animator.setInterpolator(new DecelerateInterpolator());
+        animator.addUpdateListener(a -> {
+            float f = (Float) a.getAnimatedValue();
+            params.width = Math.round(fromWidth + (toWidth - fromWidth) * f);
+            pill.setLayoutParams(params);
+            pill.setTranslationX(fromX + (toX - fromX) * f);
+        });
+        animator.start();
+    }
 
+    private void build() {
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
         TextView back = text("\u2039", 34, fg, false);
         back.setPadding(dp(8), 0, dp(16), dp(4));
+        pressable(back);
         back.setOnClickListener(v -> finish());
         top.addView(back);
         top.addView(text("Pengaturan", 22, fg, true));
@@ -754,9 +895,11 @@ public class SettingsActivity extends Activity {
         section("TAMPILAN");
         LinearLayout look = card();
         look.addView(row("Tata letak", "Grid rapat atau daftar",
-                segmented(new String[]{"Grid", "List"}, list ? 1 : 0,
-                        i -> cfg.edit().putBoolean("list", i == 1).apply())));
-        LinearLayout columnRow = row("Kolom grid", list ? "Dipakai saat Grid" : null,
+                segmented(new String[]{"Grid", "List"}, list ? 1 : 0, i -> {
+                    cfg.edit().putBoolean("list", i == 1).apply();
+                    columnRow.animate().alpha(i == 1 ? 0.4f : 1f).setDuration(200).start();
+                })));
+        columnRow = row("Kolom grid", "Dipakai di tampilan Grid",
                 segmented(new String[]{"3", "4", "5"}, cols - 3,
                         i -> cfg.edit().putInt("cols", i + 3).apply()));
         columnRow.setAlpha(list ? 0.4f : 1f);
@@ -764,7 +907,7 @@ public class SettingsActivity extends Activity {
         look.addView(row("Tema", "Ikuti sistem atau paksa",
                 segmented(new String[]{"Sistem", "Gelap", "Terang"}, theme, i -> {
                     cfg.edit().putInt("theme", i).apply();
-                    recreate();
+                    page.postDelayed(() -> recreate(), 280);
                 })));
 
         section("BERANDA");
@@ -776,6 +919,7 @@ public class SettingsActivity extends Activity {
         clear.setGravity(Gravity.CENTER);
         clear.setPadding(dp(16), dp(8), dp(16), dp(8));
         clear.setBackground(round(accent, 10));
+        pressable(clear);
         clear.setOnClickListener(v -> {
             getSharedPreferences("usage", MODE_PRIVATE).edit().clear().apply();
             Toast.makeText(this, "Riwayat dihapus", Toast.LENGTH_SHORT).show();
@@ -789,7 +933,107 @@ public class SettingsActivity extends Activity {
         info.setPadding(0, dp(8), 0, dp(8));
         about.addView(info);
     }
+
+    /** Bagian-bagian halaman muncul bergantian dari bawah. */
+    private void enter() {
+        for (int i = 0; i < page.getChildCount(); i++) {
+            View child = page.getChildAt(i);
+            child.setAlpha(0f);
+            child.setTranslationY(dp(18));
+            child.animate().alpha(1f).translationY(0f).setStartDelay(55L * i)
+                    .setDuration(280).setInterpolator(new DecelerateInterpolator()).start();
+        }
+    }
 }
+'''
+
+FILES["app/src/main/res/anim/in_right.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:interpolator/decelerate_cubic">
+    <translate
+        android:duration="280"
+        android:fromXDelta="10%p"
+        android:toXDelta="0" />
+    <alpha
+        android:duration="280"
+        android:fromAlpha="0"
+        android:toAlpha="1" />
+</set>
+'''
+
+FILES["app/src/main/res/anim/out_left.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:interpolator/decelerate_cubic">
+    <translate
+        android:duration="280"
+        android:fromXDelta="0"
+        android:toXDelta="-6%p" />
+    <alpha
+        android:duration="280"
+        android:fromAlpha="1"
+        android:toAlpha="0" />
+</set>
+'''
+
+FILES["app/src/main/res/anim/in_left.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:interpolator/decelerate_cubic">
+    <translate
+        android:duration="280"
+        android:fromXDelta="-6%p"
+        android:toXDelta="0" />
+    <alpha
+        android:duration="280"
+        android:fromAlpha="0"
+        android:toAlpha="1" />
+</set>
+'''
+
+FILES["app/src/main/res/anim/out_right.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:interpolator/decelerate_cubic">
+    <translate
+        android:duration="280"
+        android:fromXDelta="0"
+        android:toXDelta="10%p" />
+    <alpha
+        android:duration="280"
+        android:fromAlpha="1"
+        android:toAlpha="0" />
+</set>
+'''
+
+FILES["app/src/main/res/animator/press.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <set>
+            <objectAnimator
+                android:duration="110"
+                android:propertyName="scaleX"
+                android:valueTo="0.92"
+                android:valueType="floatType" />
+            <objectAnimator
+                android:duration="110"
+                android:propertyName="scaleY"
+                android:valueTo="0.92"
+                android:valueType="floatType" />
+        </set>
+    </item>
+    <item>
+        <set>
+            <objectAnimator
+                android:duration="180"
+                android:propertyName="scaleX"
+                android:valueTo="1"
+                android:valueType="floatType" />
+            <objectAnimator
+                android:duration="180"
+                android:propertyName="scaleY"
+                android:valueTo="1"
+                android:valueType="floatType" />
+        </set>
+    </item>
+</selector>
 '''
 
 for name, content in FILES.items():
