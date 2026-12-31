@@ -181,10 +181,12 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.os.Handler;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -192,14 +194,17 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 import java.util.HashSet;
 import java.util.Locale;
@@ -283,7 +288,11 @@ public class MainActivity extends Activity {
     private SharedPreferences org;
     private final Set<String> hidden = new HashSet<>();
     private final Map<String, Set<String>> folders = new TreeMap<>();
+    private FrameLayout container;
     private LinearLayout root;
+    private LinearLayout home;
+    private TextView clock;
+    private TextView dateView;
     private EditText search;
     private GridView grid;
     private LinearLayout card;
@@ -296,8 +305,21 @@ public class MainActivity extends Activity {
     private boolean listMode;
     private int columns = 4;
     private boolean showFreq = true;
+    private boolean homeEnabled = true;
+    private boolean listShown;
+    private boolean dragging;
+    private float dragStartY;
+    private float dragStartTranslation;
     private float scrollLevel;
     private float focusLevel;
+    private final Handler clockHandler = new Handler();
+    private final Runnable clockTick = new Runnable() {
+        @Override
+        public void run() {
+            updateClock();
+            clockHandler.postDelayed(this, 1000);
+        }
+    };
 
     private final BroadcastReceiver packages = new BroadcastReceiver() {
         @Override
@@ -331,6 +353,7 @@ public class MainActivity extends Activity {
         }
         reload();
         applyGlass();
+        clockHandler.post(clockTick);
     }
 
     @Override
@@ -344,6 +367,7 @@ public class MainActivity extends Activity {
         filter();
         boolean oldList = listMode;
         int oldColumns = columns;
+        boolean oldHome = homeEnabled;
         loadSettings();
         for (App app : all) {
             app.count = prefs.getInt(app.pkg, 0);
@@ -353,11 +377,16 @@ public class MainActivity extends Activity {
         } else {
             refreshCard();
         }
+        if (oldHome != homeEnabled) {
+            home.setVisibility(homeEnabled ? View.VISIBLE : View.GONE);
+            setListShown(!homeEnabled, false);
+        }
     }
 
     @Override
     protected void onDestroy() {
         unregisterReceiver(packages);
+        clockHandler.removeCallbacks(clockTick);
         super.onDestroy();
     }
 
@@ -367,15 +396,24 @@ public class MainActivity extends Activity {
         search.setText("");
         hideKeyboard();
         grid.smoothScrollToPosition(0);
+        // Tombol Home ditekan lagi: kembali ke layar utama, kecuali fitur ini dimatikan.
+        if (homeEnabled) {
+            setListShown(false, true);
+        }
     }
 
     @Override
     public void onBackPressed() {
-        // Launcher tidak boleh tertutup; tombol kembali hanya mengosongkan pencarian.
         if (search.getText().length() > 0) {
             search.setText("");
             hideKeyboard();
+            return;
         }
+        if (homeEnabled && listShown) {
+            setListShown(false, true);
+            return;
+        }
+        // Launcher tidak boleh tertutup.
     }
 
     private int dp(int value) {
@@ -398,6 +436,7 @@ public class MainActivity extends Activity {
         listMode = cfg.getBoolean("list", false);
         columns = cfg.getInt("cols", 4);
         showFreq = cfg.getBoolean("freq", true);
+        homeEnabled = cfg.getBoolean("home", true);
     }
 
     /** Pekatnya lapisan dan blur mengikuti gulir dan fokus pencarian. */
@@ -536,12 +575,115 @@ public class MainActivity extends Activity {
         gridParams.topMargin = dp(12);
         root.addView(grid, gridParams);
 
-        setContentView(root);
+        buildHome();
+        container = new FrameLayout(this);
+        container.addView(home, new FrameLayout.LayoutParams(MATCH, MATCH));
+        container.addView(root, new FrameLayout.LayoutParams(MATCH, MATCH));
+        setContentView(container);
+
         // fokus awal di luar kolom pencarian supaya keyboard dan lapisan tidak aktif sendiri
         root.setFocusable(true);
         root.setFocusableInTouchMode(true);
         root.requestFocus();
         applySettings();
+
+        home.setVisibility(homeEnabled ? View.VISIBLE : View.GONE);
+        container.post(() -> setListShown(!homeEnabled, false));
+    }
+
+    /** Layar utama: jam, tanggal, dan petunjuk geser ke atas untuk membuka daftar aplikasi. */
+    private void buildHome() {
+        home = new LinearLayout(this);
+        home.setOrientation(LinearLayout.VERTICAL);
+        home.setGravity(Gravity.CENTER);
+        home.setClickable(true);
+
+        clock = text("", 56, fg, true);
+        clock.setGravity(Gravity.CENTER);
+        home.addView(clock, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        dateView = text("", 14, dim, false);
+        dateView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams dateParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+        dateParams.topMargin = dp(4);
+        home.addView(dateView, dateParams);
+
+        TextView hint = text("\u2191 Geser ke atas untuk membuka aplikasi", 13, dim, false);
+        hint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+        hintParams.topMargin = dp(140);
+        home.addView(hint, hintParams);
+
+        home.setOnTouchListener((v, event) -> {
+            if (!homeEnabled) {
+                return false;
+            }
+            int screenH = container.getHeight();
+            if (screenH <= 0) {
+                return false;
+            }
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    dragStartY = event.getRawY();
+                    dragStartTranslation = root.getTranslationY();
+                    dragging = true;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (!dragging) {
+                        return false;
+                    }
+                    float dy = dragStartY - event.getRawY();
+                    float t = Math.max(0f, Math.min(screenH, dragStartTranslation - dy));
+                    root.setTranslationY(t);
+                    home.setAlpha(Math.max(0.25f, t / screenH));
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (!dragging) {
+                        return false;
+                    }
+                    dragging = false;
+                    boolean open = root.getTranslationY() < screenH * 0.7f;
+                    setListShown(open, true);
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        updateClock();
+    }
+
+    /** Buka atau tutup daftar aplikasi, dari atau ke layar utama. */
+    private void setListShown(boolean show, boolean animate) {
+        listShown = show;
+        int screenH = container.getHeight();
+        float target = show || !homeEnabled ? 0f : screenH;
+        if (animate) {
+            root.animate().translationY(target).setDuration(220).withEndAction(() -> {
+                if (!show) {
+                    search.setText("");
+                    hideKeyboard();
+                    grid.smoothScrollToPosition(0);
+                }
+            }).start();
+            home.animate().alpha(show ? 0f : 1f).setDuration(220).start();
+        } else {
+            root.setTranslationY(target);
+            home.setAlpha(show ? 0f : 1f);
+        }
+        if (show) {
+            root.requestFocus();
+        }
+    }
+
+    private void updateClock() {
+        if (clock == null) {
+            return;
+        }
+        Locale id = new Locale("id", "ID");
+        Date now = new Date();
+        clock.setText(new SimpleDateFormat("HH:mm", id).format(now));
+        dateView.setText(new SimpleDateFormat("EEEE, d MMMM", id).format(now));
     }
 
     private void applySettings() {
@@ -1225,6 +1367,7 @@ public class SettingsActivity extends Activity {
         int cols = cfg.getInt("cols", 4);
         int theme = cfg.getInt("theme", 0);
         boolean freq = cfg.getBoolean("freq", true);
+        boolean homeScreen = cfg.getBoolean("home", true);
 
         section("TAMPILAN");
         LinearLayout look = card();
@@ -1246,6 +1389,9 @@ public class SettingsActivity extends Activity {
 
         section("BERANDA");
         LinearLayout home = card();
+        home.addView(row("Layar utama", "Geser ke atas untuk membuka daftar aplikasi",
+                segmented(new String[]{"Tampil", "Lewati"}, homeScreen ? 0 : 1,
+                        i -> cfg.edit().putBoolean("home", i == 0).apply())));
         home.addView(row("Kartu Sering dibuka", "Di atas daftar aplikasi",
                 segmented(new String[]{"Tampil", "Sembunyi"}, freq ? 0 : 1,
                         i -> cfg.edit().putBoolean("freq", i == 0).apply())));
