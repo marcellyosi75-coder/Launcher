@@ -82,6 +82,10 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:theme="@style/S" />
     </application>
 </manifest>
 '''
@@ -89,6 +93,7 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
 FILES["app/src/main/res/values/styles.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="T" parent="android:Theme.Wallpaper.NoTitleBar" />
+    <style name="S" parent="android:Theme.DeviceDefault.Light.NoActionBar" />
 </resources>
 '''
 
@@ -175,7 +180,7 @@ public class MainActivity extends Activity {
     private int fg;
     private int dim;
     private int panel;
-    private SharedPreferences settings;
+    private boolean night;
     private boolean listMode;
     private int columns = 4;
     private boolean showFreq = true;
@@ -191,13 +196,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("usage", MODE_PRIVATE);
-        settings = getSharedPreferences("settings", MODE_PRIVATE);
-        listMode = settings.getBoolean("list", false);
-        columns = settings.getInt("cols", 4);
-        showFreq = settings.getBoolean("freq", true);
+        loadSettings();
         density = getResources().getDisplayMetrics().density;
-        boolean night = (getResources().getConfiguration().uiMode
-                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        night = Cfg.night(this);
         fg = night ? 0xFFF1F1F3 : 0xFF15161A;
         dim = night ? 0xFFB4B6BE : 0xFF4A4C54;
         panel = night ? 0xD91A1C21 : 0xE6FFFFFF;
@@ -214,6 +215,20 @@ public class MainActivity extends Activity {
             registerReceiver(packages, filter);
         }
         reload();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (Cfg.night(this) != night) {
+            recreate();
+            return;
+        }
+        loadSettings();
+        for (App app : all) {
+            app.count = prefs.getInt(app.pkg, 0);
+        }
+        applySettings();
     }
 
     @Override
@@ -303,7 +318,7 @@ public class MainActivity extends Activity {
         more.setGravity(Gravity.CENTER);
         more.setPadding(dp(16), dp(8), dp(16), dp(8));
         more.setBackground(round(panel, 14));
-        more.setOnClickListener(v -> settingsDialog());
+        more.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
         LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(WRAP, WRAP);
         moreParams.leftMargin = dp(8);
         searchRow.addView(more, moreParams);
@@ -491,7 +506,9 @@ public class MainActivity extends Activity {
         if (app.user) {
             items.add("Uninstall");
         }
-        new AlertDialog.Builder(this)
+        int style = night ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        new AlertDialog.Builder(this, style)
                 .setTitle(app.label)
                 .setItems(items.toArray(new String[0]), (dialog, which) -> {
                     Uri uri = Uri.fromParts("package", app.pkg, null);
@@ -515,33 +532,11 @@ public class MainActivity extends Activity {
         refreshCard();
     }
 
-    private void settingsDialog() {
-        String[] items = {
-                "Tampilan: " + (listMode ? "List" : "Grid"),
-                "Kolom grid: " + columns + (listMode ? " (dipakai saat Grid)" : ""),
-                "Kartu Sering dibuka: " + (showFreq ? "Tampil" : "Sembunyi"),
-                "Hapus riwayat Sering dibuka"
-        };
-        new AlertDialog.Builder(this)
-                .setTitle("Pengaturan")
-                .setItems(items, (dialog, which) -> {
-                    if (which == 0) {
-                        listMode = !listMode;
-                    } else if (which == 1) {
-                        columns = columns >= 5 ? 3 : columns + 1;
-                    } else if (which == 2) {
-                        showFreq = !showFreq;
-                    } else {
-                        prefs.edit().clear().apply();
-                        reload();
-                    }
-                    settings.edit().putBoolean("list", listMode).putInt("cols", columns)
-                            .putBoolean("freq", showFreq).apply();
-                    applySettings();
-                    settingsDialog();
-                })
-                .setNegativeButton("Selesai", null)
-                .show();
+    private void loadSettings() {
+        SharedPreferences cfg = Cfg.s(this);
+        listMode = cfg.getBoolean("list", false);
+        columns = cfg.getInt("cols", 4);
+        showFreq = cfg.getBoolean("freq", true);
     }
 
     private void hideKeyboard() {
@@ -550,6 +545,249 @@ public class MainActivity extends Activity {
             manager.hideSoftInputFromWindow(search.getWindowToken(), 0);
         }
         search.clearFocus();
+    }
+}
+'''
+
+
+FILES["app/src/main/java/id/launcher/Cfg.java"] = r'''package id.launcher;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
+
+final class Cfg {
+    private Cfg() {
+    }
+
+    static SharedPreferences s(Context context) {
+        return context.getSharedPreferences("settings", Context.MODE_PRIVATE);
+    }
+
+    /** Tema: 0 ikuti sistem, 1 gelap, 2 terang. */
+    static boolean night(Context context) {
+        int theme = s(context).getInt("theme", 0);
+        if (theme == 1) {
+            return true;
+        }
+        if (theme == 2) {
+            return false;
+        }
+        return (context.getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+}
+'''
+
+FILES["app/src/main/res/values-night/styles.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="S" parent="android:Theme.DeviceDefault.NoActionBar" />
+</resources>
+'''
+
+FILES["app/src/main/java/id/launcher/SettingsActivity.java"] = r'''package id.launcher;
+
+import android.app.Activity;
+import android.content.SharedPreferences;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+public class SettingsActivity extends Activity {
+    interface Pick {
+        void on(int index);
+    }
+
+    static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    private SharedPreferences cfg;
+    private boolean night;
+    private float density;
+    private int fg;
+    private int dim;
+    private int bg;
+    private int panel;
+    private final int accent = 0xFFE0A458;
+    private final int onAccent = 0xFF1A1C21;
+    private LinearLayout page;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        cfg = Cfg.s(this);
+        night = Cfg.night(this);
+        density = getResources().getDisplayMetrics().density;
+        fg = night ? 0xFFF1F1F3 : 0xFF15161A;
+        dim = night ? 0xFF9A9CA5 : 0xFF5A5C64;
+        bg = night ? 0xFF101114 : 0xFFF3F3F6;
+        panel = night ? 0xFF1C1E24 : 0xFFFFFFFF;
+
+        getWindow().setStatusBarColor(bg);
+        getWindow().setNavigationBarColor(bg);
+        if (!night) {
+            int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= 26) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(bg);
+        scroll.setFillViewport(true);
+        page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(8), dp(16), dp(32));
+        scroll.addView(page, new ViewGroup.LayoutParams(MATCH, WRAP));
+        setContentView(scroll);
+        render();
+    }
+
+    private int dp(int value) {
+        return Math.round(value * density);
+    }
+
+    private GradientDrawable round(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(radius));
+        return shape;
+    }
+
+    private TextView text(String value, int sp, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(sp);
+        view.setTextColor(color);
+        if (bold) {
+            view.setTypeface(null, Typeface.BOLD);
+        }
+        return view;
+    }
+
+    private void section(String title) {
+        TextView label = text(title, 13, dim, true);
+        label.setPadding(dp(8), 0, 0, 0);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, WRAP);
+        params.topMargin = dp(24);
+        page.addView(label, params);
+    }
+
+    private LinearLayout card() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(8), dp(16), dp(8));
+        card.setBackground(round(panel, 18));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
+        params.topMargin = dp(8);
+        page.addView(card, params);
+        return card;
+    }
+
+    private LinearLayout row(String title, String hint, View control) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(text(title, 16, fg, false));
+        if (hint != null) {
+            labels.addView(text(hint, 12, dim, false));
+        }
+        row.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, WRAP);
+        params.leftMargin = dp(12);
+        row.addView(control, params);
+        return row;
+    }
+
+    private View segmented(String[] labels, int selected, final Pick pick) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setBackground(round(night ? 0xFF2A2D35 : 0xFFE6E6EB, 12));
+        box.setPadding(dp(3), dp(3), dp(3), dp(3));
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            boolean on = i == selected;
+            TextView item = text(labels[i], 13, on ? onAccent : fg, on);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(dp(12), dp(7), dp(12), dp(7));
+            if (on) {
+                item.setBackground(round(accent, 10));
+            }
+            item.setOnClickListener(v -> {
+                pick.on(index);
+                render();
+            });
+            box.addView(item, new LinearLayout.LayoutParams(WRAP, WRAP));
+        }
+        return box;
+    }
+
+    private void render() {
+        page.removeAllViews();
+
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = text("\u2039", 34, fg, false);
+        back.setPadding(dp(8), 0, dp(16), dp(4));
+        back.setOnClickListener(v -> finish());
+        top.addView(back);
+        top.addView(text("Pengaturan", 22, fg, true));
+        page.addView(top, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        boolean list = cfg.getBoolean("list", false);
+        int cols = cfg.getInt("cols", 4);
+        int theme = cfg.getInt("theme", 0);
+        boolean freq = cfg.getBoolean("freq", true);
+
+        section("TAMPILAN");
+        LinearLayout look = card();
+        look.addView(row("Tata letak", "Grid rapat atau daftar",
+                segmented(new String[]{"Grid", "List"}, list ? 1 : 0,
+                        i -> cfg.edit().putBoolean("list", i == 1).apply())));
+        LinearLayout columnRow = row("Kolom grid", list ? "Dipakai saat Grid" : null,
+                segmented(new String[]{"3", "4", "5"}, cols - 3,
+                        i -> cfg.edit().putInt("cols", i + 3).apply()));
+        columnRow.setAlpha(list ? 0.4f : 1f);
+        look.addView(columnRow);
+        look.addView(row("Tema", "Ikuti sistem atau paksa",
+                segmented(new String[]{"Sistem", "Gelap", "Terang"}, theme, i -> {
+                    cfg.edit().putInt("theme", i).apply();
+                    recreate();
+                })));
+
+        section("BERANDA");
+        LinearLayout home = card();
+        home.addView(row("Kartu Sering dibuka", "Di atas daftar aplikasi",
+                segmented(new String[]{"Tampil", "Sembunyi"}, freq ? 0 : 1,
+                        i -> cfg.edit().putBoolean("freq", i == 0).apply())));
+        TextView clear = text("Hapus", 13, onAccent, true);
+        clear.setGravity(Gravity.CENTER);
+        clear.setPadding(dp(16), dp(8), dp(16), dp(8));
+        clear.setBackground(round(accent, 10));
+        clear.setOnClickListener(v -> {
+            getSharedPreferences("usage", MODE_PRIVATE).edit().clear().apply();
+            Toast.makeText(this, "Riwayat dihapus", Toast.LENGTH_SHORT).show();
+        });
+        home.addView(row("Riwayat Sering dibuka", "Hitung ulang dari nol", clear));
+
+        section("TENTANG");
+        LinearLayout about = card();
+        TextView info = text("Launcher ringan. Tanpa iklan, tanpa izin internet, "
+                + "data hanya tersimpan di HP ini.", 13, dim, false);
+        info.setPadding(0, dp(8), 0, dp(8));
+        about.addView(info);
     }
 }
 '''
