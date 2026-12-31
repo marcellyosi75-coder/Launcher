@@ -815,7 +815,7 @@ public class SettingsActivity extends Activity {
 
         final View pill = new View(this);
         pill.setBackground(round(accent, 10));
-        FrameLayout.LayoutParams pillParams = new FrameLayout.LayoutParams(0, MATCH);
+        FrameLayout.LayoutParams pillParams = new FrameLayout.LayoutParams(0, 0);
         pillParams.topMargin = dp(3);
         pillParams.bottomMargin = dp(3);
         box.addView(pill, pillParams);
@@ -848,7 +848,7 @@ public class SettingsActivity extends Activity {
             items.addView(item, new LinearLayout.LayoutParams(WRAP, WRAP));
         }
         items.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
-                movePill(pill, items, views[current[0]], false));
+                pill.post(() -> movePill(pill, items, views[current[0]], false)));
         return box;
     }
 
@@ -856,6 +856,7 @@ public class SettingsActivity extends Activity {
         final float toX = items.getLeft() + target.getLeft();
         final int toWidth = target.getWidth();
         final FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) pill.getLayoutParams();
+        params.height = target.getHeight();
         if (!animate || params.width == 0) {
             params.width = toWidth;
             pill.setLayoutParams(params);
