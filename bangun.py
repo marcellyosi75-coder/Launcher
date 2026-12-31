@@ -101,12 +101,18 @@ FILES["app/src/main/AndroidManifest.xml"] = r'''<?xml version="1.0" encoding="ut
         <activity
             android:name=".BrowserActivity"
             android:exported="false"
+            android:label="Browser"
+            android:launchMode="singleTask"
+            android:taskAffinity="id.launcher.browser"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/T" />
         <activity
             android:name=".IptvActivity"
             android:exported="false"
+            android:label="IPTV"
+            android:launchMode="singleTask"
+            android:taskAffinity="id.launcher.iptv"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/T" />
         <service
@@ -735,7 +741,7 @@ public class MainActivity extends Activity {
             return;
         }
         Intent intent = app.target != null
-                ? new Intent(this, app.target)
+                ? new Intent(this, app.target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 : new Intent(Intent.ACTION_MAIN)
                         .addCategory(Intent.CATEGORY_LAUNCHER)
                         .setComponent(app.component)
@@ -929,6 +935,12 @@ import android.view.Window;
 
 final class Cfg {
     private Cfg() {
+    }
+
+    /** Tandai app internal (browser, iptv) baru dipakai, untuk layar Recent. */
+    static void touch(Context context, String key) {
+        context.getSharedPreferences("internal_recent", Context.MODE_PRIVATE)
+                .edit().putLong(key, System.currentTimeMillis()).apply();
     }
 
     static SharedPreferences s(Context context) {
@@ -1587,6 +1599,7 @@ import java.util.List;
 public class RecentActivity extends Activity {
     private static final int MATCH = -1;
     private static final int WRAP = -2;
+    private static final String[] INTERNAL = {"internal:browser", "internal:iptv"};
 
     private LinearLayout list;
     private TextView closeAll;
@@ -1677,7 +1690,10 @@ public class RecentActivity extends Activity {
     }
 
     private void open(View card, String pkg) {
-        Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
+        Intent intent = pkg.startsWith("internal:")
+                ? new Intent(this, "internal:iptv".equals(pkg) ? IptvActivity.class : BrowserActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                : getPackageManager().getLaunchIntentForPackage(pkg);
         if (intent == null) {
             return;
         }
@@ -1714,7 +1730,7 @@ public class RecentActivity extends Activity {
                 usage.queryAndAggregateUsageStats(now - 24L * 3600 * 1000, now).values());
         boolean permitted = !stats.isEmpty();
         Collections.sort(stats, (a, b) -> Long.compare(b.getLastTimeUsed(), a.getLastTimeUsed()));
-        int count = 0;
+        List<Object[]> items = new ArrayList<>();
         for (UsageStats item : stats) {
             String pkg = item.getPackageName();
             if (pm.getLaunchIntentForPackage(pkg) == null || pkg.equals(getPackageName())
@@ -1722,8 +1738,20 @@ public class RecentActivity extends Activity {
                     || item.getLastTimeUsed() <= closed.getLong(pkg, 0)) {
                 continue;
             }
+            items.add(new Object[]{pkg, item.getLastTimeUsed()});
+        }
+        SharedPreferences own = getSharedPreferences("internal_recent", MODE_PRIVATE);
+        for (String key : INTERNAL) {
+            long t = own.getLong(key, 0);
+            if (t > closed.getLong(key, 0)) {
+                items.add(new Object[]{key, t});
+            }
+        }
+        Collections.sort(items, (a, b) -> Long.compare((Long) b[1], (Long) a[1]));
+        int count = 0;
+        for (Object[] item : items) {
             try {
-                add(pm, pkg);
+                add(pm, (String) item[0]);
             } catch (PackageManager.NameNotFoundException ignored) {
                 continue;
             }
@@ -1747,6 +1775,21 @@ public class RecentActivity extends Activity {
         }
     }
 
+    private android.graphics.drawable.Drawable iconOf(PackageManager pm, String pkg)
+            throws PackageManager.NameNotFoundException {
+        return pm.getApplicationIcon(pkg.startsWith("internal:") ? getPackageName() : pkg);
+    }
+
+    private CharSequence labelOf(PackageManager pm, String pkg) throws PackageManager.NameNotFoundException {
+        if ("internal:iptv".equals(pkg)) {
+            return "IPTV";
+        }
+        if ("internal:browser".equals(pkg)) {
+            return "Browser";
+        }
+        return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+    }
+
     private void add(PackageManager pm, String pkg) throws PackageManager.NameNotFoundException {
         float density = getResources().getDisplayMetrics().density;
         LinearLayout card = new LinearLayout(this);
@@ -1758,10 +1801,10 @@ public class RecentActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
         ImageView icon = new ImageView(this);
-        icon.setImageDrawable(pm.getApplicationIcon(pkg));
+        icon.setImageDrawable(iconOf(pm, pkg));
         head.addView(icon, new LinearLayout.LayoutParams(dp(28), dp(28)));
         TextView name = new TextView(this);
-        name.setText(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+        name.setText(labelOf(pm, pkg));
         name.setTextSize(14);
         name.setSingleLine(true);
         name.setTextColor(Cfg.fg(night));
@@ -1775,7 +1818,7 @@ public class RecentActivity extends Activity {
             preview.setImageBitmap(shot);
             preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
         } else {
-            preview.setImageDrawable(pm.getApplicationIcon(pkg));
+            preview.setImageDrawable(iconOf(pm, pkg));
             preview.setScaleType(ImageView.ScaleType.CENTER);
         }
         LinearLayout.LayoutParams shotParams = new LinearLayout.LayoutParams(MATCH, dp(360));
@@ -1785,7 +1828,7 @@ public class RecentActivity extends Activity {
         card.setOnClickListener(v -> open(card, pkg));
         card.setOnLongClickListener(v -> {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", pkg, null)));
+                    Uri.fromParts("package", pkg.startsWith("internal:") ? getPackageName() : pkg, null)));
             return true;
         });
         swipeUp(card, pkg);
@@ -1848,7 +1891,18 @@ public class RecentActivity extends Activity {
     private void close(String pkg) {
         closed.edit().putLong(pkg, System.currentTimeMillis()).apply();
         RecentService.SHOTS.remove(pkg);
-        ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).killBackgroundProcesses(pkg);
+        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        if (pkg.startsWith("internal:")) {
+            String cls = ("internal:iptv".equals(pkg) ? IptvActivity.class : BrowserActivity.class).getName();
+            for (ActivityManager.AppTask t : am.getAppTasks()) {
+                android.content.ComponentName c = t.getTaskInfo().baseIntent.getComponent();
+                if (c != null && cls.equals(c.getClassName())) {
+                    t.finishAndRemoveTask();
+                }
+            }
+        } else {
+            am.killBackgroundProcesses(pkg);
+        }
     }
 
     private void remove(View card, String pkg) {
@@ -2147,6 +2201,7 @@ public class BrowserActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Cfg.touch(this, "internal:browser");
         web.onResume();
     }
 
@@ -2815,6 +2870,7 @@ public class IptvActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Cfg.touch(this, "internal:iptv");
         if (player.getVisibility() == View.VISIBLE) {
             video.start();
         }
