@@ -38,6 +38,14 @@ android {
         versionCode 1
         versionName '1.0'
     }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -167,6 +175,10 @@ public class MainActivity extends Activity {
     private int fg;
     private int dim;
     private int panel;
+    private SharedPreferences settings;
+    private boolean listMode;
+    private int columns = 4;
+    private boolean showFreq = true;
 
     private final BroadcastReceiver packages = new BroadcastReceiver() {
         @Override
@@ -179,6 +191,10 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("usage", MODE_PRIVATE);
+        settings = getSharedPreferences("settings", MODE_PRIVATE);
+        listMode = settings.getBoolean("list", false);
+        columns = settings.getInt("cols", 4);
+        showFreq = settings.getBoolean("freq", true);
         density = getResources().getDisplayMetrics().density;
         boolean night = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
@@ -279,7 +295,19 @@ public class MainActivity extends Activity {
             }
             return true;
         });
-        root.addView(search, new LinearLayout.LayoutParams(MATCH, WRAP));
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchRow.addView(search, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView more = text("\u22ee", 22, fg, true);
+        more.setGravity(Gravity.CENTER);
+        more.setPadding(dp(16), dp(8), dp(16), dp(8));
+        more.setBackground(round(panel, 14));
+        more.setOnClickListener(v -> settingsDialog());
+        LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+        moreParams.leftMargin = dp(8);
+        searchRow.addView(more, moreParams);
+        root.addView(searchRow, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -313,15 +341,14 @@ public class MainActivity extends Activity {
 
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
-                return cell(shown.get(position), false, convertView);
+                return cell(shown.get(position), false, listMode, convertView);
             }
         };
         grid = new GridView(this);
-        grid.setNumColumns(4);
-        grid.setVerticalSpacing(dp(8));
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         grid.setSelector(new ColorDrawable(0x00000000));
         grid.setAdapter(adapter);
+        applySettings();
         grid.setOnItemClickListener((parent, view, position, id) -> launch(shown.get(position)));
         grid.setOnItemLongClickListener((parent, view, position, id) -> {
             menu(shown.get(position));
@@ -334,26 +361,39 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
-    private View cell(App app, boolean withCount, View reuse) {
-        LinearLayout view;
-        if (reuse != null) {
+    private View cell(App app, boolean withCount, boolean row, View reuse) {
+        LinearLayout view = null;
+        if (reuse != null && Boolean.valueOf(row).equals(reuse.getTag())) {
             view = (LinearLayout) reuse;
-        } else {
+        }
+        if (view == null) {
             view = new LinearLayout(this);
-            view.setOrientation(LinearLayout.VERTICAL);
-            view.setGravity(Gravity.CENTER_HORIZONTAL);
-            view.setPadding(dp(2), dp(4), dp(2), dp(4));
+            view.setTag(row);
             ImageView icon = new ImageView(this);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            view.addView(icon, new LinearLayout.LayoutParams(dp(48), dp(48)));
-            TextView name = text("", 12, fg, false);
+            TextView name = text("", row ? 16 : 12, fg, false);
             name.setSingleLine(true);
             name.setEllipsize(TextUtils.TruncateAt.END);
-            name.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(MATCH, WRAP);
-            nameParams.topMargin = dp(4);
-            view.addView(name, nameParams);
-            view.addView(text("", 11, dim, false));
+            TextView counter = text("", 11, dim, false);
+            if (row) {
+                view.setOrientation(LinearLayout.HORIZONTAL);
+                view.setGravity(Gravity.CENTER_VERTICAL);
+                view.setPadding(dp(8), dp(6), dp(8), dp(6));
+                view.addView(icon, new LinearLayout.LayoutParams(dp(44), dp(44)));
+                LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(0, WRAP, 1f);
+                nameParams.leftMargin = dp(14);
+                view.addView(name, nameParams);
+            } else {
+                view.setOrientation(LinearLayout.VERTICAL);
+                view.setGravity(Gravity.CENTER_HORIZONTAL);
+                view.setPadding(dp(2), dp(4), dp(2), dp(4));
+                view.addView(icon, new LinearLayout.LayoutParams(dp(48), dp(48)));
+                name.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+                nameParams.topMargin = dp(4);
+                view.addView(name, nameParams);
+            }
+            view.addView(counter, new LinearLayout.LayoutParams(WRAP, WRAP));
         }
         ((ImageView) view.getChildAt(0)).setImageDrawable(app.icon);
         ((TextView) view.getChildAt(1)).setText(app.label);
@@ -377,9 +417,9 @@ public class MainActivity extends Activity {
             top = top.subList(0, 4);
         }
         boolean searching = search.getText().length() > 0;
-        card.setVisibility(top.isEmpty() || searching ? View.GONE : View.VISIBLE);
+        card.setVisibility(top.isEmpty() || searching || !showFreq ? View.GONE : View.VISIBLE);
         for (final App app : top) {
-            View view = cell(app, true, null);
+            View view = cell(app, true, false, null);
             view.setOnClickListener(v -> launch(app));
             view.setOnLongClickListener(v -> {
                 menu(app);
@@ -468,6 +508,42 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void applySettings() {
+        grid.setNumColumns(listMode ? 1 : columns);
+        grid.setVerticalSpacing(dp(listMode ? 2 : 8));
+        grid.setAdapter(adapter);
+        refreshCard();
+    }
+
+    private void settingsDialog() {
+        String[] items = {
+                "Tampilan: " + (listMode ? "List" : "Grid"),
+                "Kolom grid: " + columns + (listMode ? " (dipakai saat Grid)" : ""),
+                "Kartu Sering dibuka: " + (showFreq ? "Tampil" : "Sembunyi"),
+                "Hapus riwayat Sering dibuka"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Pengaturan")
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        listMode = !listMode;
+                    } else if (which == 1) {
+                        columns = columns >= 5 ? 3 : columns + 1;
+                    } else if (which == 2) {
+                        showFreq = !showFreq;
+                    } else {
+                        prefs.edit().clear().apply();
+                        reload();
+                    }
+                    settings.edit().putBoolean("list", listMode).putInt("cols", columns)
+                            .putBoolean("freq", showFreq).apply();
+                    applySettings();
+                    settingsDialog();
+                })
+                .setNegativeButton("Selesai", null)
+                .show();
+    }
+
     private void hideKeyboard() {
         InputMethodManager manager = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         if (manager != null) {
@@ -482,4 +558,55 @@ for name, content in FILES.items():
     path = Path("proyek") / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+import base64
+KEYSTORE = """
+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
+"""
+Path("proyek/app/debug.keystore").write_bytes(base64.b64decode(KEYSTORE))
 print(f"{len(FILES)} file dibuat di proyek/")
