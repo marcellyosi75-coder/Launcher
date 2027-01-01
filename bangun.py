@@ -1427,6 +1427,8 @@ FILES["app/src/main/res/xml/recent_service.xml"] = r'''<?xml version="1.0" encod
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRequestFilterKeyEvents"
+    android:canRequestFilterKeyEvents="true"
     android:canRetrieveWindowContent="false"
     android:canTakeScreenshot="true"
     android:description="@string/recent_desc"
@@ -1447,6 +1449,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.Display;
+import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 
 import java.util.LinkedHashMap;
@@ -1514,6 +1517,26 @@ public class RecentService extends AccessibilityService {
             oursSince = 0;
             watch(getPackageManager().getLaunchIntentForPackage(pkg) == null ? null : pkg);
         }
+    }
+
+    /** Tombol Recent (navigasi 3 tombol) ditangkap langsung, tanpa bergantung pada layar Recent bawaan. */
+    @Override
+    protected boolean onKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() != KeyEvent.KEYCODE_APP_SWITCH) {
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            watch(null);
+            boolean again = oursSince > 0 && SystemClock.uptimeMillis() - oursSince > 700;
+            if (again) {
+                oursSince = 0;
+            }
+            startActivity(new Intent(this, RecentActivity.class)
+                    .putExtra("back", again)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }
+        // ditelan agar layar Recent bawaan (bila ada) tidak ikut terbuka
+        return true;
     }
 
     private void watch(String pkg) {
