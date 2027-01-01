@@ -1425,11 +1425,11 @@ FILES["app/src/main/res/values/strings.xml"] = r'''<?xml version="1.0" encoding=
 
 FILES["app/src/main/res/xml/recent_service.xml"] = r'''<?xml version="1.0" encoding="utf-8"?>
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeViewClicked"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagRequestFilterKeyEvents"
+    android:accessibilityFlags="flagRequestFilterKeyEvents|flagReportViewIds"
     android:canRequestFilterKeyEvents="true"
-    android:canRetrieveWindowContent="false"
+    android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/recent_desc"
     android:notificationTimeout="50" />
@@ -1451,6 +1451,7 @@ import android.os.SystemClock;
 import android.view.Display;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -1467,6 +1468,7 @@ public class RecentService extends AccessibilityService {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private String current;
     private long oursSince; // kapan layar Recent kita tampil, 0 = tidak
+    private long lastOpen;
 
     private final Runnable capture = new Runnable() {
         @Override
@@ -1478,6 +1480,13 @@ public class RecentService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            if ("com.android.systemui".contentEquals(event.getPackageName() == null ? "" : event.getPackageName())
+                    && isRecentButton(event)) {
+                openRecent();
+            }
+            return;
+        }
         CharSequence name = event.getClassName();
         CharSequence from = event.getPackageName();
         if (name == null || from == null) {
@@ -1519,24 +1528,52 @@ public class RecentService extends AccessibilityService {
         }
     }
 
-    /** Tombol Recent (navigasi 3 tombol) ditangkap langsung, tanpa bergantung pada layar Recent bawaan. */
+    /**
+     * Tanpa One UI Home, tombol Recent tidak mengirim apa pun ke sistem, tetapi tombol navigasi
+     * SystemUI tetap melaporkan kliknya ke aksesibilitas. Dari situ kita buka Recent sendiri.
+     */
+    private boolean isRecentButton(AccessibilityEvent event) {
+        CharSequence desc = event.getContentDescription();
+        String text = desc == null ? "" : desc.toString().toLowerCase();
+        if (text.contains("recent") || text.contains("terbaru") || text.contains("overview")
+                || text.contains("app switch") || text.contains("ikhtisar")) {
+            return true;
+        }
+        AccessibilityNodeInfo node = event.getSource();
+        if (node == null) {
+            return false;
+        }
+        String id = node.getViewIdResourceName();
+        node.recycle();
+        return id != null && id.contains("recent");
+    }
+
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
         if (event.getKeyCode() != KeyEvent.KEYCODE_APP_SWITCH) {
             return false;
         }
         if (event.getAction() == KeyEvent.ACTION_UP) {
-            watch(null);
-            boolean again = oursSince > 0 && SystemClock.uptimeMillis() - oursSince > 700;
-            if (again) {
-                oursSince = 0;
-            }
-            startActivity(new Intent(this, RecentActivity.class)
-                    .putExtra("back", again)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            openRecent();
         }
         // ditelan agar layar Recent bawaan (bila ada) tidak ikut terbuka
         return true;
+    }
+
+    private void openRecent() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastOpen < 400) {
+            return; // klik dan key event untuk satu tekanan yang sama
+        }
+        lastOpen = now;
+        watch(null);
+        boolean again = oursSince > 0 && now - oursSince > 700;
+        if (again) {
+            oursSince = 0;
+        }
+        startActivity(new Intent(this, RecentActivity.class)
+                .putExtra("back", again)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     private void watch(String pkg) {
