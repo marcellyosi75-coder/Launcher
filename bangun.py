@@ -1427,7 +1427,7 @@ FILES["app/src/main/res/xml/recent_service.xml"] = r'''<?xml version="1.0" encod
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged|typeViewClicked"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagRequestFilterKeyEvents|flagReportViewIds"
+    android:accessibilityFlags="flagRequestFilterKeyEvents|flagReportViewIds|flagRequestAccessibilityButton"
     android:canRequestFilterKeyEvents="true"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
@@ -1437,6 +1437,7 @@ FILES["app/src/main/res/xml/recent_service.xml"] = r'''<?xml version="1.0" encod
 
 FILES["app/src/main/java/id/launcher/RecentService.java"] = r'''package id.launcher;
 
+import android.accessibilityservice.AccessibilityButtonController;
 import android.accessibilityservice.AccessibilityService;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -1452,6 +1453,7 @@ import android.view.Display;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Toast;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -1481,9 +1483,16 @@ public class RecentService extends AccessibilityService {
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            if ("com.android.systemui".contentEquals(event.getPackageName() == null ? "" : event.getPackageName())
-                    && isRecentButton(event)) {
-                openRecent();
+            if ("com.android.systemui".contentEquals(event.getPackageName() == null ? "" : event.getPackageName())) {
+                if (isRecentButton(event)) {
+                    openRecent();
+                } else {
+                    // diagnosa sementara: tampilkan apa yang diklik agar cocok dengan tombol Recent Samsung
+                    AccessibilityNodeInfo src = event.getSource();
+                    String id = src == null ? "-" : String.valueOf(src.getViewIdResourceName());
+                    Toast.makeText(this, "klik: " + event.getContentDescription() + " | " + id
+                            + " | " + event.getClassName(), Toast.LENGTH_SHORT).show();
+                }
             }
             return;
         }
@@ -1525,6 +1534,20 @@ public class RecentService extends AccessibilityService {
             }
             oursSince = 0;
             watch(getPackageManager().getLaunchIntentForPackage(pkg) == null ? null : pkg);
+        }
+    }
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        if (Build.VERSION.SDK_INT >= 26) {
+            getAccessibilityButtonController().registerAccessibilityButtonCallback(
+                    new AccessibilityButtonController.AccessibilityButtonCallback() {
+                        @Override
+                        public void onClicked(AccessibilityButtonController controller) {
+                            openRecent();
+                        }
+                    });
         }
     }
 
