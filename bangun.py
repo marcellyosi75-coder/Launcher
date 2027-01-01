@@ -1453,7 +1453,6 @@ import android.view.Display;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.widget.Toast;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -1486,12 +1485,6 @@ public class RecentService extends AccessibilityService {
             if ("com.android.systemui".contentEquals(event.getPackageName() == null ? "" : event.getPackageName())) {
                 if (isRecentButton(event)) {
                     openRecent();
-                } else {
-                    // diagnosa sementara: tampilkan apa yang diklik agar cocok dengan tombol Recent Samsung
-                    AccessibilityNodeInfo src = event.getSource();
-                    String id = src == null ? "-" : String.valueOf(src.getViewIdResourceName());
-                    Toast.makeText(this, "klik: " + event.getContentDescription() + " | " + id
-                            + " | " + event.getClassName(), Toast.LENGTH_SHORT).show();
                 }
             }
             return;
